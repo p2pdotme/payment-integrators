@@ -451,15 +451,18 @@ contract MockDiamond {
     // may call them (contracts-v4 OrderProcessorFacet; raise reverts
     // NotAuthorized(), appeal NotDisputeUser()). On a B2B SELL `order.user` is
     // the seller's proxy, so an integrator that places SELLs through a proxy
-    // must forward both itself. The raise windows and status rules match the
-    // live facet. The appeal is simplified to "raised and below tier 3": the
-    // live decision-window / SLA rules are exercised by the mainnet fork test.
+    // must forward both itself. The raise windows, status rules and appeal
+    // ladder match the live facet, with the INR values: a pending tier-1/2
+    // decision is appealable for 4h, and an undecided tier becomes appealable
+    // once its SLA (24h at tier 1, 72h at tier 2) lapses. Tier 3 is final.
 
     error NotDisputeUser();
     error CannotRaiseDisputeTwice();
     error DisputeAlreadySettled();
     error DisputeNotRaised();
     error DisputeAtFinalTier();
+    error DisputeAppealNotDue();
+    error DisputeAppealWindowClosed();
     error DisputeTimeNotReached();
     error DisputeTimeExpired();
     error InvalidOrderStatusToRaiseDispute();
@@ -474,6 +477,13 @@ contract MockDiamond {
     /// @notice DisputeStatus for BUY orders (SELL keeps it on the SellOrder):
     ///         0 DEFAULT, 1 RAISED, 2 SETTLED.
     mapping(uint256 => uint8) public buyDisputeStatus;
+    mapping(uint256 => uint256) public disputeTierSince;
+    /// @notice Non-zero while a tier-1/2 decision is pending appeal.
+    mapping(uint256 => uint256) public disputeDecidedAt;
+
+    uint256 public constant DISPUTE_APPEAL_WINDOW = 4 hours;
+    uint256 public constant DISPUTE_SLA_TIER1 = 24 hours;
+    uint256 public constant DISPUTE_SLA_TIER2 = 72 hours;
 
     event MockDisputeRaised(uint256 orderId, address caller, uint256 redactTransId);
     event MockDisputeAppealed(uint256 orderId, address caller, uint8 tier);
@@ -510,8 +520,18 @@ contract MockDiamond {
             o.disputeStatus = 1;
         }
         disputeTier[orderId] = 1;
+        disputeTierSince[orderId] = block.timestamp;
+        disputeDecidedAt[orderId] = 0;
         disputeRedactTransId[orderId] = redactTransId;
         emit MockDisputeRaised(orderId, msg.sender, redactTransId);
+    }
+
+    /// @notice Test-only: the current tier (1 or 2) records a decision that is
+    ///         pending appeal, as a USER-fault ruling is on the live Diamond.
+    function simulateDisputeDecision(uint256 orderId) external {
+        uint8 tier = disputeTier[orderId];
+        require(tier == 1 || tier == 2, "No appealable tier");
+        disputeDecidedAt[orderId] = block.timestamp;
     }
 
     function appealDispute(uint256 orderId) external {
@@ -521,8 +541,19 @@ contract MockDiamond {
         if (st != 1) revert DisputeNotRaised();
         if (msg.sender != (isBuy ? b.user : sellOrders[orderId].user)) revert NotDisputeUser();
         uint8 tier = disputeTier[orderId];
-        if (tier >= 3) revert DisputeAtFinalTier();
+        uint256 decidedAt = disputeDecidedAt[orderId];
+        if (decidedAt != 0) {
+            if (block.timestamp >= decidedAt + DISPUTE_APPEAL_WINDOW) {
+                revert DisputeAppealWindowClosed();
+            }
+        } else {
+            if (tier >= 3) revert DisputeAtFinalTier();
+            uint256 sla = tier == 1 ? DISPUTE_SLA_TIER1 : DISPUTE_SLA_TIER2;
+            if (block.timestamp < disputeTierSince[orderId] + sla) revert DisputeAppealNotDue();
+        }
         disputeTier[orderId] = tier + 1;
+        disputeTierSince[orderId] = block.timestamp;
+        disputeDecidedAt[orderId] = 0;
         emit MockDisputeAppealed(orderId, msg.sender, tier + 1);
     }
 

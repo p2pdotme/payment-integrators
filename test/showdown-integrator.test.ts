@@ -2134,11 +2134,20 @@ describe("ShowdownCheckoutIntegrator", function () {
       expect(await mockDiamond.disputeTier(orderId)).to.equal(1);
     });
 
-    it("lets the seller appeal up to tier 3, and the Diamond refuses a fourth", async function () {
+    it("forwards appeals under the Diamond's ladder rules, up to tier 3", async function () {
       const { orderId, proxy } = await completedCashout(user);
       await advance(SELL_RAISE_DELAY);
       await integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT);
 
+      // Undecided and inside tier 1's SLA: the Diamond refuses.
+      await expectDiamondRevert(
+        () => integrator.connect(user).userAppealOfframpDispute(orderId),
+        proxy,
+        "DisputeAppealNotDue"
+      );
+
+      // Tier 1 rules against the seller; they appeal inside the window.
+      await mockDiamond.simulateDisputeDecision(orderId);
       await expect(integrator.connect(user).userAppealOfframpDispute(orderId))
         .to.emit(integrator, "OfframpDisputeForwarded")
         .withArgs(
@@ -2148,6 +2157,9 @@ describe("ShowdownCheckoutIntegrator", function () {
         )
         .and.to.emit(mockDiamond, "MockDisputeAppealed")
         .withArgs(orderId, proxy, 2);
+
+      // Tier 2 misses its 72h SLA; the seller escalates to tier 3.
+      await advance(72 * 60 * 60);
       await integrator.connect(user).userAppealOfframpDispute(orderId);
       expect(await mockDiamond.disputeTier(orderId)).to.equal(3);
 
@@ -2155,6 +2167,19 @@ describe("ShowdownCheckoutIntegrator", function () {
         () => integrator.connect(user).userAppealOfframpDispute(orderId),
         proxy,
         "DisputeAtFinalTier"
+      );
+    });
+
+    it("surfaces a closed appeal window from the Diamond", async function () {
+      const { orderId, proxy } = await completedCashout(user);
+      await advance(SELL_RAISE_DELAY);
+      await integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT);
+      await mockDiamond.simulateDisputeDecision(orderId);
+      await advance(4 * 60 * 60);
+      await expectDiamondRevert(
+        () => integrator.connect(user).userAppealOfframpDispute(orderId),
+        proxy,
+        "DisputeAppealWindowClosed"
       );
     });
 
@@ -2245,6 +2270,7 @@ describe("ShowdownCheckoutIntegrator", function () {
         integrator,
         "OfframpDisputeForwarded"
       );
+      await mockDiamond.simulateDisputeDecision(orderId);
       await expect(integrator.connect(user).userAppealOfframpDispute(orderId)).to.emit(
         integrator,
         "OfframpDisputeForwarded"
@@ -2294,6 +2320,7 @@ describe("ShowdownCheckoutIntegrator", function () {
       const integratorBefore = await mockUsdc.balanceOf(integratorAddr);
 
       await integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT);
+      await mockDiamond.simulateDisputeDecision(orderId);
       await integrator.connect(user).userAppealOfframpDispute(orderId);
 
       expect(await mockUsdc.balanceOf(proxy)).to.equal(proxyBefore);

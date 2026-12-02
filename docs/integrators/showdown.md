@@ -118,7 +118,8 @@ On an offramp SELL the Diamond records `order.user` = the seller's proxy, and it
 
 Each checks that `getOrderIntegrator(orderId)` is this contract (else `NotOrderIntegrator`) and that `proxyOwner[order.user] == msg.sender` (else `NotOrderOwner`), then calls through `UserProxy.execute(diamond, …, usdc, 0)` and emits `OfframpDisputeForwarded(orderId, user, selector)`. The Diamond keeps its own rules (SELL: 30 min to 7 days after placement, order COMPLETED; appeal ladder and windows), and its revert comes back wrapped in `UserProxy.CallFailed(reason)`.
 
-- **Not gated by `blocked[]`, `offrampEnabled` or the KYC tier.** A dispute moves no funds through this contract; it is the seller's remedy against a merchant, so a block never takes it away.
+- **Not gated by `blocked[]`, `offrampEnabled` or the KYC tier.** It is the seller's remedy against a merchant, and a block stops new conversions without taking it away. A ruling the seller wins cancels the SELL and refunds principal + fee to their proxy, where `userBridgeBackToSolana` or `userRescueProxyUsdc` gets it out.
+- **The integrator's own record does not follow a dispute.** `reconcile` latches at the first terminal status (#55), so a cash-out reconciled as COMPLETED keeps reading COMPLETED after a refund. Read the Diamond for disputed orders.
 - **BUY orders need no forwarder.** Their `order.user` is the buyer's own wallet, which raises and appeals on the Diamond directly.
 - **`finalizeDispute` is not forwarded.** It is permissionless on the Diamond.
 - **Orders placed on a previous integrator are out of reach.** Their `order.user` is that integrator's proxy, which only that integrator can drive.
