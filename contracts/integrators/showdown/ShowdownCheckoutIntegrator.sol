@@ -142,6 +142,9 @@ contract ShowdownCheckoutIntegrator is IP2PIntegrator {
     /// @notice `minFinalityThreshold` must be 1000 (Fast) or 2000 (Standard). (#75)
     error InvalidFinalityThreshold();
     error InsufficientBridgedFunds();
+    /// @notice The Diamond says this order was not placed through this
+    ///         integrator, so it has no proxy here to dispute from.
+    error NotOrderIntegrator();
 
     // ─── Events ───────────────────────────────────────────────────────
 
@@ -221,6 +224,10 @@ contract ShowdownCheckoutIntegrator is IP2PIntegrator {
     ///         whether funds moved — investigate off-chain. (#96)
     event OfframpDeliveryUnsettled(uint256 indexed orderId, uint8 status);
     event OfframpReconciled(uint256 indexed orderId, uint8 status);
+    /// @notice The seller raised (`action` = raiseDispute selector) or appealed
+    ///         (`action` = appealDispute selector) a dispute on one of their
+    ///         cash-outs, through their proxy.
+    event OfframpDisputeForwarded(uint256 indexed orderId, address indexed user, bytes4 action);
 
     // ─── Tier / region constants ──────────────────────────────────────
 
@@ -1612,6 +1619,65 @@ contract ShowdownCheckoutIntegrator is IP2PIntegrator {
             }
         }
         emit OfframpReconciled(orderId, currentStatus);
+    }
+
+    // ─── Offramp disputes ─────────────────────────────────────────────
+    //
+    // On an offramp SELL the Diamond records `order.user` = the seller's
+    // proxy, and it accepts `raiseDispute` / `appealDispute` from `order.user`
+    // only. The proxy obeys this contract alone, so without these forwarders
+    // nobody can dispute a cash-out — e.g. one a merchant marked paid without
+    // sending the fiat. BUY orders need none: their `order.user` is the
+    // buyer's own wallet, which calls the Diamond directly.
+    //
+    // Deliberately NOT gated by `blocked[]`, `offrampEnabled` or the KYC tier.
+    // A dispute moves no funds through this contract; it is the seller's
+    // remedy against a merchant, and a block must never take it away. The
+    // Diamond applies its own window, status and tier rules and its revert
+    // comes back wrapped in `UserProxy.CallFailed(reason)`.
+    //
+    // `finalizeDispute` is not forwarded: it is permissionless on the Diamond.
+
+    /**
+     * @notice Raise a dispute on one of the caller's own cash-outs.
+     * @param orderId       Diamond order id of the offramp SELL.
+     * @param redactTransId Evidence reference passed through to the Diamond.
+     */
+    function userRaiseOfframpDispute(uint256 orderId, uint256 redactTransId) external nonReentrant {
+        UserProxy(_disputeProxy(orderId)).execute(
+            diamond,
+            abi.encodeCall(IOrderFlow.raiseDispute, (orderId, redactTransId)),
+            address(usdc),
+            0
+        );
+        emit OfframpDisputeForwarded(orderId, msg.sender, IOrderFlow.raiseDispute.selector);
+    }
+
+    /**
+     * @notice Appeal a dispute on one of the caller's own cash-outs to the next
+     *         tier: a pending tier-1/2 decision inside its appeal window, or a
+     *         tier that missed its decision SLA.
+     */
+    function userAppealOfframpDispute(uint256 orderId) external nonReentrant {
+        UserProxy(_disputeProxy(orderId)).execute(
+            diamond,
+            abi.encodeCall(IOrderFlow.appealDispute, (orderId)),
+            address(usdc),
+            0
+        );
+        emit OfframpDisputeForwarded(orderId, msg.sender, IOrderFlow.appealDispute.selector);
+    }
+
+    /// @dev The proxy to dispute from: the order's `order.user`, provided the
+    ///      order came through this integrator and that proxy belongs to the
+    ///      caller. Both facts are read from the Diamond and this contract's own
+    ///      `proxyOwner`; nothing is taken from the caller but the order id.
+    function _disputeProxy(uint256 orderId) internal view returns (address proxy) {
+        if (IB2BGateway(diamond).getOrderIntegrator(orderId) != address(this)) {
+            revert NotOrderIntegrator();
+        }
+        proxy = IOrderFlow(diamond).getOrdersById(orderId).user;
+        if (proxyOwner[proxy] != msg.sender) revert NotOrderOwner();
     }
 
     // ─── Internals: proxy ─────────────────────────────────────────────

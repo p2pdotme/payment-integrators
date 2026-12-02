@@ -107,6 +107,24 @@ The burn runs inside `onOrderComplete` through an external self-call under `try/
 
 Both are owner-settable. **Do not treat a burn-time fee revert as the safety net** (#88): Circle's docs say an insufficient `maxFee` reverts the burn at source, but the deployed Base messenger exposes none of the minimum-fee surface (`minFee()` etc. all revert — #75's probe), so the deployed build likely predates that enforcement and the claim has never been verified by simulating a burn. Today it is moot — the live minimum fee at Standard is 0, so there is nothing to revert on. If Fast is ever enabled, order the two setters correctly (fee first, then threshold) rather than counting on a revert to catch a mistake.
 
+## Disputes on cash-outs
+
+On an offramp SELL the Diamond records `order.user` = the seller's proxy, and it accepts `raiseDispute` / `appealDispute` from `order.user` only. The proxy obeys only this contract, so the seller reaches the Diamond through two forwarders:
+
+| Function                                          | Forwards                               | Who may call                   |
+| ------------------------------------------------- | -------------------------------------- | ------------------------------ |
+| `userRaiseOfframpDispute(orderId, redactTransId)` | `raiseDispute(orderId, redactTransId)` | the owner of the order's proxy |
+| `userAppealOfframpDispute(orderId)`               | `appealDispute(orderId)`               | the owner of the order's proxy |
+
+Each checks that `getOrderIntegrator(orderId)` is this contract (else `NotOrderIntegrator`) and that `proxyOwner[order.user] == msg.sender` (else `NotOrderOwner`), then calls through `UserProxy.execute(diamond, …, usdc, 0)` and emits `OfframpDisputeForwarded(orderId, user, selector)`. The Diamond keeps its own rules (SELL: 30 min to 7 days after placement, order COMPLETED; appeal ladder and windows), and its revert comes back wrapped in `UserProxy.CallFailed(reason)`.
+
+- **Not gated by `blocked[]`, `offrampEnabled` or the KYC tier.** A dispute moves no funds through this contract; it is the seller's remedy against a merchant, so a block never takes it away.
+- **BUY orders need no forwarder.** Their `order.user` is the buyer's own wallet, which raises and appeals on the Diamond directly.
+- **`finalizeDispute` is not forwarded.** It is permissionless on the Diamond.
+- **Orders placed on a previous integrator are out of reach.** Their `order.user` is that integrator's proxy, which only that integrator can drive.
+
+`scripts/local/fork-showdown-disputes.ts` rehearses the whole path on a local fork of Base mainnet: deploy from the owner EOA, dual-sign registration, a real cash-out through a live merchant, raise, a tier-1 ruling, and appeal.
+
 ## Token model, and the Base Sepolia caveat
 
 `usdc` is simultaneously the token the Diamond settles in **and** the token CCTP burns. These coincide on Base mainnet, where the Diamond settles in Circle USDC.
@@ -117,7 +135,7 @@ Both are owner-settable. **Do not treat a burn-time fee revert as the safety net
 
 ## Registration
 
-Register with **`usdcThroughIntegrator = false`**. The onramp pins `recipientAddr = address(this)`, so completion routes USDC to the integrator without needing the flag; the offramp SELL pulls from `order.user` (the seller's proxy) and never routes completion USDC back through the integrator.
+Register with **`usdcThroughIntegrator = false`** and the cancel callback **on**: on mainnet that is the 4-argument `registerIntegrator(integrator, false, proxyImpl, true)`, proposed by the Marketing Safe and executed by the Dev Safe. The onramp pins `recipientAddr = address(this)`, so completion routes USDC to the integrator without needing the flag; the offramp SELL pulls from `order.user` (the seller's proxy) and never routes completion USDC back through the integrator.
 
 ## Reference
 

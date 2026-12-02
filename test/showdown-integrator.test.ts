@@ -2069,4 +2069,236 @@ describe("ShowdownCheckoutIntegrator", function () {
       ).to.be.revertedWithCustomError(proxyContract, "OnlyIntegrator");
     });
   });
+
+  // ─── Offramp disputes ───────────────────────────────────────────────
+  //
+  // On a SELL the Diamond records order.user = the seller's proxy and lets only
+  // order.user raise or appeal. MockDiamond enforces that ACL exactly as the
+  // live facet does, so these tests fail if the forwarders are missing.
+
+  describe("offramp disputes", function () {
+    const SELL_RAISE_DELAY = 30 * 60; // the Diamond's SELL raise window opens 30 min after placement
+    const REDACT = 4242n;
+
+    async function advance(seconds: number) {
+      await ethers.provider.send("evm_increaseTime", [seconds]);
+      await ethers.provider.send("evm_mine", []);
+    }
+
+    /** A cash-out the merchant marked paid and the Diamond completed. */
+    async function completedCashout(who: SignerWithAddress, amount = USDC(50)) {
+      const proxy = await bridgeIn(who, amount + USDC(1)); // + fee headroom
+      const orderId = await offrampToPaid(who, amount);
+      await mockDiamond.completeSellOrder(orderId);
+      return { orderId, proxy };
+    }
+
+    /** The Diamond's own revert, as it surfaces through UserProxy.execute. */
+    async function expectDiamondRevert(send: () => Promise<unknown>, proxy: string, error: string) {
+      const proxyContract = await ethers.getContractAt("UserProxy", proxy);
+      await expect(send())
+        .to.be.revertedWithCustomError(proxyContract, "CallFailed")
+        .withArgs(mockDiamond.interface.encodeErrorResult(error, []));
+    }
+
+    beforeEach(async function () {
+      await verify(user, "kyc", KYC_CAP);
+    });
+
+    it("reproduces the gap: the seller cannot raise from their own wallet", async function () {
+      const { orderId, proxy } = await completedCashout(user);
+      await advance(SELL_RAISE_DELAY);
+      expect((await mockDiamond.getOrdersById(orderId)).user).to.equal(proxy);
+      await expect(
+        mockDiamond.connect(user).raiseDispute(orderId, REDACT)
+      ).to.be.revertedWithCustomError(mockDiamond, "NotAuthorized");
+    });
+
+    it("lets the seller raise a dispute on their cash-out through their proxy", async function () {
+      const { orderId, proxy } = await completedCashout(user);
+      await advance(SELL_RAISE_DELAY);
+
+      await expect(integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT))
+        .to.emit(integrator, "OfframpDisputeForwarded")
+        .withArgs(
+          orderId,
+          user.address,
+          mockDiamond.interface.getFunction("raiseDispute")!.selector
+        )
+        .and.to.emit(mockDiamond, "MockDisputeRaised")
+        .withArgs(orderId, proxy, REDACT);
+
+      const ord = await mockDiamond.getOrdersById(orderId);
+      expect(ord.disputeInfo.status).to.equal(1); // RAISED
+      expect(ord.disputeInfo.redactTransId).to.equal(REDACT);
+      expect(await mockDiamond.disputeTier(orderId)).to.equal(1);
+    });
+
+    it("lets the seller appeal up to tier 3, and the Diamond refuses a fourth", async function () {
+      const { orderId, proxy } = await completedCashout(user);
+      await advance(SELL_RAISE_DELAY);
+      await integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT);
+
+      await expect(integrator.connect(user).userAppealOfframpDispute(orderId))
+        .to.emit(integrator, "OfframpDisputeForwarded")
+        .withArgs(
+          orderId,
+          user.address,
+          mockDiamond.interface.getFunction("appealDispute")!.selector
+        )
+        .and.to.emit(mockDiamond, "MockDisputeAppealed")
+        .withArgs(orderId, proxy, 2);
+      await integrator.connect(user).userAppealOfframpDispute(orderId);
+      expect(await mockDiamond.disputeTier(orderId)).to.equal(3);
+
+      await expectDiamondRevert(
+        () => integrator.connect(user).userAppealOfframpDispute(orderId),
+        proxy,
+        "DisputeAtFinalTier"
+      );
+    });
+
+    it("refuses anyone but the proxy's owner", async function () {
+      const { orderId } = await completedCashout(user);
+      await advance(SELL_RAISE_DELAY);
+
+      // A stranger with no proxy here.
+      await expect(
+        integrator.connect(stranger).userRaiseOfframpDispute(orderId, REDACT)
+      ).to.be.revertedWithCustomError(integrator, "NotOrderOwner");
+      await expect(
+        integrator.connect(stranger).userAppealOfframpDispute(orderId)
+      ).to.be.revertedWithCustomError(integrator, "NotOrderOwner");
+
+      // Another seller with a proxy of their own.
+      await verify(user2, "kyc", KYC_CAP);
+      await completedCashout(user2);
+      await expect(
+        integrator.connect(user2).userRaiseOfframpDispute(orderId, REDACT)
+      ).to.be.revertedWithCustomError(integrator, "NotOrderOwner");
+    });
+
+    it("refuses a BUY: the buyer's own wallet is order.user and raises directly", async function () {
+      const orderId = await mockDiamond.nextOrderId();
+      await integrator.connect(user).userBuyUsdcToSolana(USDC(20), INR, SOLANA_ATA, 1, "", 0, 0);
+      await mockDiamond.simulateOrderAccepted(orderId);
+      await mockDiamond.connect(user).paidBuyOrder(orderId);
+      await mockDiamond.simulateOrderCancelled(orderId);
+      await advance(15 * 60);
+
+      await expect(
+        integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT)
+      ).to.be.revertedWithCustomError(integrator, "NotOrderOwner");
+      await expect(mockDiamond.connect(user).raiseDispute(orderId, REDACT))
+        .to.emit(mockDiamond, "MockDisputeRaised")
+        .withArgs(orderId, user.address, REDACT);
+    });
+
+    it("refuses an order that did not come through this integrator", async function () {
+      // Unknown id: getOrderIntegrator is address(0).
+      await expect(
+        integrator.connect(user).userRaiseOfframpDispute(999_999, REDACT)
+      ).to.be.revertedWithCustomError(integrator, "NotOrderIntegrator");
+
+      // A cash-out placed on another integrator, e.g. the previous version.
+      // Its order.user is that integrator's proxy, which this one cannot drive.
+      const current = integrator;
+      const other = await (
+        await ethers.getContractFactory("ShowdownCheckoutIntegrator")
+      ).deploy(
+        await mockDiamond.getAddress(),
+        usdcAddr,
+        await tokenMessenger.getAddress(),
+        await messageTransmitter.getAddress(),
+        SOLANA_DOMAIN,
+        DAILY_COUNT,
+        livenessAttestor.address,
+        kycAttestor.address,
+        LIVENESS_CAP_INDIA,
+        LIVENESS_CAP_ABROAD,
+        KYC_CAP_INDIA,
+        KYC_CAP_ABROAD
+      );
+      await mockDiamond.registerIntegrator(await other.getAddress(), await other.proxyImpl());
+      integrator = other; // the helpers below act on `integrator`
+      integratorAddr = await other.getAddress();
+      await verify(user, "kyc", KYC_CAP);
+      const { orderId } = await completedCashout(user);
+      await advance(SELL_RAISE_DELAY);
+
+      expect(await mockDiamond.getOrderIntegrator(orderId)).to.equal(await other.getAddress());
+      await expect(
+        current.connect(user).userRaiseOfframpDispute(orderId, REDACT)
+      ).to.be.revertedWithCustomError(current, "NotOrderIntegrator");
+      await expect(
+        current.connect(user).userAppealOfframpDispute(orderId)
+      ).to.be.revertedWithCustomError(current, "NotOrderIntegrator");
+    });
+
+    it("still lets a blocked seller dispute, with the offramp switched off", async function () {
+      const { orderId } = await completedCashout(user);
+      await advance(SELL_RAISE_DELAY);
+      await integrator.connect(owner).setUserBlocked(user.address, true);
+      await integrator.connect(owner).setOfframpEnabled(false);
+
+      await expect(integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT)).to.emit(
+        integrator,
+        "OfframpDisputeForwarded"
+      );
+      await expect(integrator.connect(user).userAppealOfframpDispute(orderId)).to.emit(
+        integrator,
+        "OfframpDisputeForwarded"
+      );
+    });
+
+    it("leaves the Diamond's own rules in force", async function () {
+      const { orderId, proxy } = await completedCashout(user);
+
+      // Too early: the SELL window opens 30 min after placement.
+      await expectDiamondRevert(
+        () => integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT),
+        proxy,
+        "DisputeTimeNotReached"
+      );
+      // Nothing to appeal yet.
+      await expectDiamondRevert(
+        () => integrator.connect(user).userAppealOfframpDispute(orderId),
+        proxy,
+        "DisputeNotRaised"
+      );
+
+      await advance(SELL_RAISE_DELAY);
+      await integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT);
+      await expectDiamondRevert(
+        () => integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT),
+        proxy,
+        "CannotRaiseDisputeTwice"
+      );
+    });
+
+    it("refuses a cash-out that never completed (the Diamond's status rule)", async function () {
+      const proxy = await bridgeIn(user, USDC(51));
+      const orderId = await offrampToPaid(user, USDC(50)); // PAID, not COMPLETED
+      await advance(SELL_RAISE_DELAY);
+      await expectDiamondRevert(
+        () => integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT),
+        proxy,
+        "InvalidOrderStatusToRaiseDispute"
+      );
+    });
+
+    it("moves no USDC: proxy and integrator balances are unchanged", async function () {
+      const { orderId, proxy } = await completedCashout(user);
+      await advance(SELL_RAISE_DELAY);
+      const proxyBefore = await mockUsdc.balanceOf(proxy);
+      const integratorBefore = await mockUsdc.balanceOf(integratorAddr);
+
+      await integrator.connect(user).userRaiseOfframpDispute(orderId, REDACT);
+      await integrator.connect(user).userAppealOfframpDispute(orderId);
+
+      expect(await mockUsdc.balanceOf(proxy)).to.equal(proxyBefore);
+      expect(await mockUsdc.balanceOf(integratorAddr)).to.equal(integratorBefore);
+      expect(await mockUsdc.allowance(proxy, await mockDiamond.getAddress())).to.equal(0);
+    });
+  });
 });
