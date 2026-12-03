@@ -228,6 +228,7 @@ contract MockDiamond {
             paid: false,
             accepted: false
         });
+        orderPlacedAt[orderId] = block.timestamp;
 
         emit MockOrderPlaced(orderId, effectiveIntegrator, user, amount);
     }
@@ -265,6 +266,8 @@ contract MockDiamond {
             disputeRaisedBy: 0,
             disputeStatus: 0
         });
+        sellOrderIntegrator[orderId] = effectiveIntegrator;
+        orderPlacedAt[orderId] = block.timestamp;
         emit MockSellOrderPlaced(orderId, user, amount, currency);
     }
 
@@ -442,6 +445,118 @@ contract MockDiamond {
         emit MockOrderCancelled(orderId);
     }
 
+    // ─── Disputes: OrderProcessorFacet + B2BGatewayFacet ────────────
+    //
+    // Mirrors the live ACL on raiseDispute / appealDispute: ONLY `order.user`
+    // may call them (contracts-v4 OrderProcessorFacet; raise reverts
+    // NotAuthorized(), appeal NotDisputeUser()). On a B2B SELL `order.user` is
+    // the seller's proxy, so an integrator that places SELLs through a proxy
+    // must forward both itself. The raise windows, status rules and appeal
+    // ladder match the live facet, with the INR values: a pending tier-1/2
+    // decision is appealable for 4h, and an undecided tier becomes appealable
+    // once its SLA (24h at tier 1, 72h at tier 2) lapses. Tier 3 is final.
+
+    error NotDisputeUser();
+    error CannotRaiseDisputeTwice();
+    error DisputeAlreadySettled();
+    error DisputeNotRaised();
+    error DisputeAtFinalTier();
+    error DisputeAppealNotDue();
+    error DisputeAppealWindowClosed();
+    error DisputeTimeNotReached();
+    error DisputeTimeExpired();
+    error InvalidOrderStatusToRaiseDispute();
+
+    /// @notice orderId => integrator a B2B SELL was placed through (BUYs keep
+    ///         theirs on `orders[id].integrator`).
+    mapping(uint256 => address) public sellOrderIntegrator;
+    mapping(uint256 => uint256) public orderPlacedAt;
+    mapping(uint256 => uint256) public disputeRedactTransId;
+    /// @notice 0 = no dispute, else the tier (1..3) the dispute sits at.
+    mapping(uint256 => uint8) public disputeTier;
+    /// @notice DisputeStatus for BUY orders (SELL keeps it on the SellOrder):
+    ///         0 DEFAULT, 1 RAISED, 2 SETTLED.
+    mapping(uint256 => uint8) public buyDisputeStatus;
+    mapping(uint256 => uint256) public disputeTierSince;
+    /// @notice Non-zero while a tier-1/2 decision is pending appeal.
+    mapping(uint256 => uint256) public disputeDecidedAt;
+
+    uint256 public constant DISPUTE_APPEAL_WINDOW = 4 hours;
+    uint256 public constant DISPUTE_SLA_TIER1 = 24 hours;
+    uint256 public constant DISPUTE_SLA_TIER2 = 72 hours;
+
+    event MockDisputeRaised(uint256 orderId, address caller, uint256 redactTransId);
+    event MockDisputeAppealed(uint256 orderId, address caller, uint8 tier);
+
+    /// @notice Mock of B2BGatewayFacet.getOrderIntegrator: address(0) for an
+    ///         order that did not come through the gateway.
+    function getOrderIntegrator(uint256 orderId) external view returns (address) {
+        address b = orders[orderId].integrator;
+        return b != address(0) ? b : sellOrderIntegrator[orderId];
+    }
+
+    function raiseDispute(uint256 orderId, uint256 redactTransId) external {
+        Order storage b = orders[orderId];
+        if (b.integrator != address(0)) {
+            uint8 st = buyDisputeStatus[orderId];
+            if (st == 1) revert CannotRaiseDisputeTwice();
+            if (st == 2) revert DisputeAlreadySettled();
+            if (msg.sender != b.user) revert NotAuthorized();
+            uint256 t0 = orderPlacedAt[orderId];
+            if (block.timestamp < t0 + 15 minutes) revert DisputeTimeNotReached();
+            if (block.timestamp > t0 + 24 hours) revert DisputeTimeExpired();
+            if (!b.cancelled || !b.paid) revert InvalidOrderStatusToRaiseDispute();
+            buyDisputeStatus[orderId] = 1;
+        } else {
+            SellOrder storage o = sellOrders[orderId];
+            if (o.disputeStatus == 1) revert CannotRaiseDisputeTwice();
+            if (o.disputeStatus == 2) revert DisputeAlreadySettled();
+            // An unknown id has user == address(0), so it fails here too, as live.
+            if (msg.sender != o.user) revert NotAuthorized();
+            uint256 t0 = orderPlacedAt[orderId];
+            if (block.timestamp < t0 + 30 minutes) revert DisputeTimeNotReached();
+            if (block.timestamp > t0 + 7 days) revert DisputeTimeExpired();
+            if (o.status != SellStatus.COMPLETED) revert InvalidOrderStatusToRaiseDispute();
+            o.disputeStatus = 1;
+        }
+        disputeTier[orderId] = 1;
+        disputeTierSince[orderId] = block.timestamp;
+        disputeDecidedAt[orderId] = 0;
+        disputeRedactTransId[orderId] = redactTransId;
+        emit MockDisputeRaised(orderId, msg.sender, redactTransId);
+    }
+
+    /// @notice Test-only: the current tier (1 or 2) records a decision that is
+    ///         pending appeal, as a USER-fault ruling is on the live Diamond.
+    function simulateDisputeDecision(uint256 orderId) external {
+        uint8 tier = disputeTier[orderId];
+        require(tier == 1 || tier == 2, "No appealable tier");
+        disputeDecidedAt[orderId] = block.timestamp;
+    }
+
+    function appealDispute(uint256 orderId) external {
+        Order storage b = orders[orderId];
+        bool isBuy = b.integrator != address(0);
+        uint8 st = isBuy ? buyDisputeStatus[orderId] : sellOrders[orderId].disputeStatus;
+        if (st != 1) revert DisputeNotRaised();
+        if (msg.sender != (isBuy ? b.user : sellOrders[orderId].user)) revert NotDisputeUser();
+        uint8 tier = disputeTier[orderId];
+        uint256 decidedAt = disputeDecidedAt[orderId];
+        if (decidedAt != 0) {
+            if (block.timestamp >= decidedAt + DISPUTE_APPEAL_WINDOW) {
+                revert DisputeAppealWindowClosed();
+            }
+        } else {
+            if (tier >= 3) revert DisputeAtFinalTier();
+            uint256 sla = tier == 1 ? DISPUTE_SLA_TIER1 : DISPUTE_SLA_TIER2;
+            if (block.timestamp < disputeTierSince[orderId] + sla) revert DisputeAppealNotDue();
+        }
+        disputeTier[orderId] = tier + 1;
+        disputeTierSince[orderId] = block.timestamp;
+        disputeDecidedAt[orderId] = 0;
+        emit MockDisputeAppealed(orderId, msg.sender, tier + 1);
+    }
+
     // ─── SELL: OrderFlowFacet ────────────────────────────────────────
 
     /**
@@ -473,6 +588,7 @@ contract MockDiamond {
             disputeRaisedBy: 0,
             disputeStatus: 0
         });
+        orderPlacedAt[orderId] = block.timestamp;
         emit MockSellOrderPlaced(orderId, msg.sender, amount, currency);
     }
 
@@ -753,6 +869,8 @@ contract MockDiamond {
         o.id = orderId;
         o.disputeInfo.raisedBy = s.disputeRaisedBy;
         o.disputeInfo.status = s.disputeStatus;
+        o.disputeInfo.redactTransId = disputeRedactTransId[orderId];
+        o.placedTimestamp = orderPlacedAt[orderId];
         // Remaining strings / arrays default-init to empty.
     }
 

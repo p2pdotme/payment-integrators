@@ -123,4 +123,14 @@ interface IOrderFlow {
     ///         offramp record into a wrong terminal state by passing the
     ///         wrong status.
     function getOrdersById(uint256 orderId) external view returns (OrderView memory);
+
+    /// @notice OrderProcessorFacet dispute entrypoints. Both accept ONLY
+    ///         `order.user` as the caller: raise reverts `NotAuthorized()`
+    ///         (0xea8e4eb5) and appeal `NotDisputeUser()` (0x69ac4b4e) for
+    ///         anyone else. A SELL may be raised 30 min to 7 days after
+    ///         placement, once the order is COMPLETED, and not once insurance
+    ///         has paid the user for it (`OrderInsuranceClaimSettled()`).
+    function raiseDispute(uint256 orderId, uint256 redactTransId) external;
+
+    function appealDispute(uint256 orderId) external;
 }

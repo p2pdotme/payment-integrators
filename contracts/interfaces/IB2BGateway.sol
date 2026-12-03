@@ -31,4 +31,8 @@ interface IB2BGateway {
         uint256 preferredPaymentChannelConfigId,
         uint256 fiatAmountLimit
     ) external returns (uint256 orderId);
+
+    /// @notice The integrator a B2B order was placed through, or address(0)
+    ///         for an order that did not come through the gateway.
+    function getOrderIntegrator(uint256 orderId) external view returns (address);
 }
