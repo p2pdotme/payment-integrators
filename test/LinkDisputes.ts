@@ -501,10 +501,13 @@ describe("Link-order disputes", function () {
       });
     }
 
-    /** A dispute the customer has raised and a tier can now rule on. */
+    /** A dispute the customer has raised and tier 1 has ruled on, so it can be
+     *  appealed now (the live ladder allows an appeal only within 4 h of a
+     *  ruling, or once a tier misses its SLA). */
     async function disputed(): Promise<bigint> {
       const orderId = await cancelledAfterPaying();
       await router.connect(agent1).dispute(LINK, orderId, LAST4, await disputeSig(LINK, orderId));
+      await mockDiamond.simulateDisputeDecision(orderId);
       return orderId;
     }
 
@@ -516,7 +519,7 @@ describe("Link-order disputes", function () {
         .and.to.emit(mockDiamond, "MockDisputeAppealed")
         .withArgs(orderId, await integrator.proxyAddress(merchant1.address), 2);
       expect(await router.appealsFiled(orderId)).to.equal(1);
-      expect(await mockDiamond.disputeTierOf(orderId)).to.equal(2);
+      expect(await mockDiamond.disputeTier(orderId)).to.equal(2);
     });
 
     it("the digest is the one the pay page signs, and moves to the next appeal number", async function () {
@@ -539,11 +542,12 @@ describe("Link-order disputes", function () {
       await expect(
         router.connect(agent1).appeal(LINK, orderId, first)
       ).to.be.revertedWithCustomError(router, "BadCustomerSignature");
-      expect(await mockDiamond.disputeTierOf(orderId)).to.equal(2);
+      expect(await mockDiamond.disputeTier(orderId)).to.equal(2);
 
-      // The customer's own second appeal goes through, to the final tier.
+      // Tier 2 rules too; the customer's own second appeal goes through, to the final tier.
+      await mockDiamond.simulateDisputeDecision(orderId);
       await router.connect(agent1).appeal(LINK, orderId, await appealSig(LINK, orderId, 2));
-      expect(await mockDiamond.disputeTierOf(orderId)).to.equal(3);
+      expect(await mockDiamond.disputeTier(orderId)).to.equal(3);
 
       // Tier 3 is final: the Diamond refuses, and the Router's count rolls back.
       const finalErr = mockDiamond.interface.encodeErrorResult("DisputeAtFinalTier", []);
@@ -603,7 +607,7 @@ describe("Link-order disputes", function () {
       await integrator.pause();
       await integrator.setLinkOrdersEnabled(false);
       await router.connect(agent1).appeal(LINK, orderId, await appealSig(LINK, orderId, 1));
-      expect(await mockDiamond.disputeTierOf(orderId)).to.equal(2);
+      expect(await mockDiamond.disputeTier(orderId)).to.equal(2);
     });
 
     it("the merchant appeals their own link order directly, with no delay", async function () {
@@ -629,7 +633,7 @@ describe("Link-order disputes", function () {
       await expect(integrator.connect(merchant2).linkDispute(LINK, orderId, 0n, true))
         .to.be.revertedWithCustomError(proxy2, "CallFailed")
         .withArgs(err);
-      expect(await mockDiamond.disputeTierOf(orderId)).to.equal(0);
+      expect(await mockDiamond.disputeTier(orderId)).to.equal(1); // still where the raise put it
     });
 
     it("a frozen merchant cannot appeal; their customer still can", async function () {
@@ -639,7 +643,7 @@ describe("Link-order disputes", function () {
         integrator.connect(merchant1).linkDispute(ethers.ZeroHash, orderId, 0n, true)
       ).to.be.revertedWithCustomError(integrator, "MerchantIsFrozen");
       await router.connect(agent1).appeal(LINK, orderId, await appealSig(LINK, orderId, 1));
-      expect(await mockDiamond.disputeTierOf(orderId)).to.equal(2);
+      expect(await mockDiamond.disputeTier(orderId)).to.equal(2);
     });
 
     it("the relayer entry point acts for the link's owner, and refuses a link that does not exist", async function () {

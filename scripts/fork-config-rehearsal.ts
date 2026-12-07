@@ -17,22 +17,32 @@ const V2 = "0xA012B6D5D6d74224C3B046780965D5EC7AAB20a5";
 async function main() {
   if (network.name !== "fork") throw new Error("fork only");
   const meta: any = await network.provider.send("hardhat_metadata", []);
-  if (Number(meta?.forkedNetwork?.chainId) !== 8453) throw new Error("not a local copy of Base mainnet");
+  if (Number(meta?.forkedNetwork?.chainId) !== 8453)
+    throw new Error("not a local copy of Base mainnet");
   await network.provider.send("evm_mine", []);
   const [deployer] = await ethers.getSigners();
-  console.log(`Local copy of Base mainnet at block ${meta.forkedNetwork.forkBlockNumber}; test deployer ${deployer.address}`);
+  console.log(
+    `Local copy of Base mainnet at block ${meta.forkedNetwork.forkBlockNumber}; test deployer ${deployer.address}`
+  );
 
   // Deploy as the deploy script does: 4 libraries, the integrator, then V2 as the previous integrator.
   const libs: Record<string, string> = {};
   let gas = 0n;
-  for (const n of ["PaymentLinksLib", "MerchantRegistryLib", "SettlementLib", "MerchantImportLib"]) {
+  for (const n of [
+    "PaymentLinksLib",
+    "MerchantRegistryLib",
+    "SettlementLib",
+    "MerchantImportLib",
+  ]) {
     const c = await (await ethers.getContractFactory(n)).deploy();
     gas += BigInt((await c.deploymentTransaction()!.wait())!.gasUsed);
     libs[n] = await c.getAddress();
   }
   // Third argument = EXTRA OWNERS (none here). Previous integrators are a separate
   // call, as in scripts/deploy-merchant-terminal.ts (which also copies V2's roles).
-  const I: any = await (await ethers.getContractFactory("MerchantTerminalIntegrator", { libraries: libs })).deploy(DIAMOND, USDC, []);
+  const I: any = await (
+    await ethers.getContractFactory("MerchantTerminalIntegrator", { libraries: libs })
+  ).deploy(DIAMOND, USDC, []);
   gas += BigInt((await I.deploymentTransaction()!.wait())!.gasUsed);
   const IA = await I.getAddress();
   gas += BigInt((await (await I.setPreviousIntegrators([V2])).wait()).gasUsed);

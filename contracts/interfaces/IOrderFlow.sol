@@ -60,10 +60,13 @@ interface IOrderFlow {
     function cancelOrder(uint256 orderId) external;
 
     /// @notice Raises a dispute on an order. Same `order.user` gate as
-    ///         `paidBuyOrder` (OrderProcessorFacet.raiseDispute).
-    /// @dev Only for a BUY that was CANCELLED after being marked paid
-    ///      (`paidTimestamp != 0`), 15 min to 24 h after placement.
-    ///      `redactTransId` is the last 4 digits of the payer's bank transfer.
+    ///         `paidBuyOrder` (OrderProcessorFacet.raiseDispute): anyone else
+    ///         reverts NotAuthorized() (0xea8e4eb5).
+    /// @dev A BUY only once CANCELLED after being marked paid
+    ///      (`paidTimestamp != 0`), 15 min to 24 h after placement. A SELL
+    ///      30 min to 7 days after placement, once COMPLETED, and not once
+    ///      insurance has paid the user for it (`OrderInsuranceClaimSettled()`).
+    ///      `redactTransId` is the last 4 digits of the bank transfer.
     function raiseDispute(uint256 orderId, uint256 redactTransId) external;
 
     /// @notice Appeals an open dispute to the next tier (routed to the
