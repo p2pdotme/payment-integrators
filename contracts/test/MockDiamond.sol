@@ -192,12 +192,35 @@ contract MockDiamond {
         forceOrderId = id;
     }
 
+    /* ── p2p.me's user blacklist (GetterFacet.getReputationManager) ───────
+     *
+     * Unset by default (address(0)): an integrator that reads the blacklist
+     * finds none, so existing suites are unaffected. `noReputationGetter`
+     * makes the getter revert the way a Diamond that does not route it does
+     * (Base Sepolia today).
+     */
+    address public reputationManager;
+    bool public noReputationGetter;
+
+    function setReputationManager(address rm) external {
+        reputationManager = rm;
+    }
+
+    function setNoReputationGetter(bool v) external {
+        noReputationGetter = v;
+    }
+
+    function getReputationManager() external view returns (address) {
+        require(!noReputationGetter, "Diamond: Function does not exist");
+        return reputationManager;
+    }
+
     function placeB2BOrder(
         address user,
         uint256 amount,
         bytes32 currency,
         address recipientAddr,
-        string calldata /* pubKey */,
+        string calldata pubKey,
         uint256 /* circleId */,
         uint256 /* preferredPaymentChannelConfigId */,
         uint256 /* fiatAmountLimit */
@@ -217,6 +240,11 @@ contract MockDiamond {
         }
 
         orderId = forceOrderId != 0 ? forceOrderId : nextOrderId++;
+        placedAtOf[orderId] = block.timestamp;
+        buyPubKeyOf[orderId] = pubKey;
+        // What the real Diamond records as the order's fiatAmount: the USDC
+        // principal at the currency's buy price (6 decimals both).
+        fiatAmountOf[orderId] = (amount * buyPriceOf[currency]) / 1e6;
         orders[orderId] = Order({
             integrator: effectiveIntegrator,
             user: user,
@@ -378,6 +406,28 @@ contract MockDiamond {
         require(order.integrator != address(0), "Unknown order");
         require(!order.completed && !order.cancelled, "Terminal");
         order.accepted = true;
+        acceptedAtOf[orderId] = block.timestamp;
+        acceptedByOf[orderId] = msg.sender;
+    }
+
+    /// @notice An LP takes the order AND shares where to pay: `encUpi` is the
+    ///         payout address encrypted to the customer's key (`buyPubKeyOf`),
+    ///         as on the real Diamond. Lets the customer's pay-to-UPI screen be
+    ///         tested in a browser against a local node.
+    function simulateOrderAcceptedWithUpi(uint256 orderId, string calldata encUpi) external {
+        Order storage order = orders[orderId];
+        require(order.integrator != address(0), "Unknown order");
+        require(!order.completed && !order.cancelled && !order.paid, "Terminal");
+        order.accepted = true;
+        acceptedAtOf[orderId] = block.timestamp;
+        acceptedByOf[orderId] = msg.sender;
+        encUpiOf[orderId] = encUpi;
+        // What the customer is charged once matched: principal plus the
+        // small-order fee, at the buy price (the real Diamond's actualFiatAmount).
+        uint256 fee = order.amount < smallOrderThresholdOf[order.currency]
+            ? smallOrderFixedFeeBuyOf[order.currency]
+            : 0;
+        actualFiatOf[orderId] = ((order.amount + fee) * buyPriceOf[order.currency]) / 1e6;
     }
 
     event MockOrderPaid(uint256 orderId, address caller);
@@ -398,6 +448,7 @@ contract MockDiamond {
         if (!order.accepted) revert OrderStatusInvalid();
 
         order.paid = true;
+        paidAtOf[orderId] = block.timestamp;
         emit MockOrderPaid(orderId, msg.sender);
     }
 
@@ -524,6 +575,16 @@ contract MockDiamond {
         disputeDecidedAt[orderId] = 0;
         disputeRedactTransId[orderId] = redactTransId;
         emit MockDisputeRaised(orderId, msg.sender, redactTransId);
+    }
+
+    /// @notice Test-only: p2p.me's admin settles a BUY dispute, so it is no
+    ///         longer open (status 2). For a MERCHANT-fault ruling the order then
+    ///         completes: call simulateOrderComplete, which reopens a cancelled
+    ///         BUY as the live dispute path does. A USER-fault ruling leaves it
+    ///         cancelled.
+    function simulateDisputeSettled(uint256 orderId) external {
+        require(buyDisputeStatus[orderId] == 1, "No open BUY dispute");
+        buyDisputeStatus[orderId] = 2;
     }
 
     /// @notice Test-only: the current tier (1 or 2) records a decision that is
@@ -739,6 +800,64 @@ contract MockDiamond {
         sellOrders[orderId].disputeStatus = status;
     }
 
+    // ─── Prices (test-only; for the relayer's checkout-session suites) ───────
+    /// @notice The BUY price per currency, 6-dec fiat per USDC, and the
+    ///         small-order fee rule — read by the relayer to price a session
+    ///         amount in USDC, exactly as it reads the live Diamond's
+    ///         PriceConfigFacet. 0 = no price: the relayer then refuses to price.
+    mapping(bytes32 => uint256) public buyPriceOf;
+    mapping(bytes32 => uint256) public smallOrderThresholdOf;
+    mapping(bytes32 => uint256) public smallOrderFixedFeeBuyOf;
+    /// @notice When each BUY was placed, its fiat amount, and when it was
+    ///         marked paid — the real Diamond's placedTimestamp, fiatAmount
+    ///         and paidTimestamp.
+    mapping(uint256 => uint256) public placedAtOf;
+    mapping(uint256 => uint256) public fiatAmountOf;
+    mapping(uint256 => uint256) public paidAtOf;
+    /// @notice BUY orders: the customer's key, when an LP accepted, who, and
+    ///         the payout address the LP shared (encrypted to that key).
+    mapping(uint256 => string) public buyPubKeyOf;
+    mapping(uint256 => uint256) public acceptedAtOf;
+    mapping(uint256 => address) public acceptedByOf;
+    mapping(uint256 => string) public encUpiOf;
+    mapping(uint256 => uint256) public actualFiatOf;
+
+    struct PriceConfig {
+        uint256 buyPrice;
+        uint256 sellPrice;
+        int256 buyPriceOffset;
+        uint256 baseSpread;
+    }
+
+    function setBuyPrice(
+        bytes32 currency,
+        uint256 price,
+        uint256 smallThreshold,
+        uint256 smallFee
+    ) external {
+        buyPriceOf[currency] = price;
+        smallOrderThresholdOf[currency] = smallThreshold;
+        smallOrderFixedFeeBuyOf[currency] = smallFee;
+    }
+
+    function getPriceConfig(bytes32 currency) external view returns (PriceConfig memory) {
+        return
+            PriceConfig({
+                buyPrice: buyPriceOf[currency],
+                sellPrice: 0,
+                buyPriceOffset: 0,
+                baseSpread: 0
+            });
+    }
+
+    function getSmallOrderThreshold(bytes32 currency) external view returns (uint256) {
+        return smallOrderThresholdOf[currency];
+    }
+
+    function getSmallOrderFixedFeeBuy(bytes32 currency) external view returns (uint256) {
+        return smallOrderFixedFeeBuyOf[currency];
+    }
+
     function getAdditionalOrderDetails(
         uint256 orderId
     ) external view returns (AdditionalOrderDetailsView memory) {
@@ -746,15 +865,15 @@ contract MockDiamond {
             AdditionalOrderDetailsView({
                 fixedFeePaid: uint64(_sellFee(sellOrders[orderId].amount)),
                 tipsPaid: 0,
-                acceptedTimestamp: 0,
-                paidTimestamp: 0,
+                acceptedTimestamp: uint128(acceptedAtOf[orderId]),
+                paidTimestamp: uint128(paidAtOf[orderId]),
                 reserved2: 0,
                 actualUsdtAmount: additionalOrderDetailsFeeUnready
                     ? 0
                     : actualUsdtAmountOverride[orderId] != 0
                         ? actualUsdtAmountOverride[orderId]
                         : sellOrders[orderId].amount + _sellFee(sellOrders[orderId].amount),
-                actualFiatAmount: 0
+                actualFiatAmount: actualFiatOf[orderId]
             });
     }
 
@@ -846,15 +965,22 @@ contract MockDiamond {
         // otherwise fall through to the SELL view (reconcile/finalize/etc.).
         Order storage b = orders[orderId];
         if (b.integrator != address(0)) {
-            // Map the BUY flags to the Diamond's OrderStatus codes (COMPLETED=3,
-            // CANCELLED=4, else PLACED=0). Mirrors how a real completed BUY reads.
-            o.status = b.completed ? 3 : (b.cancelled ? 4 : 0);
+            // Map the BUY flags to the Diamond's OrderStatus codes (PLACED=0,
+            // ACCEPTED=1, PAID=2, COMPLETED=3, CANCELLED=4), as a real BUY reads.
+            o.status = b.completed ? 3 : (b.cancelled ? 4 : (b.paid ? 2 : (b.accepted ? 1 : 0)));
+            o.pubkey = buyPubKeyOf[orderId];
+            o.encUpi = encUpiOf[orderId];
+            o.acceptedMerchant = acceptedByOf[orderId];
             o.orderType = 0; // BUY
             o.amount = b.amount;
+            o.fiatAmount = fiatAmountOf[orderId];
+            o.placedTimestamp = placedAtOf[orderId];
             o.user = b.user;
             o.recipientAddr = b.recipientAddr;
             o.currency = b.currency;
             o.id = orderId;
+            o.disputeInfo.status = buyDisputeStatus[orderId];
+            o.disputeInfo.redactTransId = disputeRedactTransId[orderId];
             return o;
         }
         SellOrder storage s = sellOrders[orderId];
