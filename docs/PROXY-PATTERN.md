@@ -20,13 +20,32 @@ This document explains why `UserProxy` exists, what its API actually is, and wha
 `UserProxy` does two things:
 
 1. **Be the `msg.sender` to upstream protocols on behalf of the user**, so per-user state lives at a deterministic, per-user address.
-2. **Trap USDC**. USDC on the proxy can only exit through `execute` calls the integrator drives. The user-initiated `sweepERC20` rejects USDC; `execute` does not auto-refund the remainder back to the user EOA.
+2. **Trap USDC**. USDC on the proxy can only exit through paths the integrator drives (`execute` and `transferERC20ToIntegrator`). The user-initiated `sweepERC20` rejects USDC; `execute` does not auto-refund the remainder back to the user EOA.
 
 ## Why USDC is trapped
 
 The B2B flow converts user-supplied fiat into USDC on Base. If a scammer onboarded as a business and used a tame-looking integrator to convert fiat → USDC, they would have a way to evade the consumer-side fraud checks the protocol applies to direct B2C orders. By forcing USDC to exit only through whatever protocol the integrator routes to, we make the conversion irreversibly tied to the deliverable (e.g. an NFT minted to the user EOA, or a credit consumed within the integrator's flow).
 
-Practical implication: if your integrator strands USDC on a proxy (e.g. because Megapot rejected a batch order), you need a **credit-redemption path** that consumes that USDC by re-running the upstream call. You cannot refund it to the user EOA. See `LotPotCheckoutIntegrator` for a worked example.
+The invariant is about **USDC that a fiat payment bought**: it must never reach the user EOA through the proxy.
+
+Practical implication: if your integrator strands fiat-bought USDC on a proxy (e.g. because Megapot rejected a batch order), you need a **credit-redemption path** that consumes that USDC by re-running the upstream call. You cannot refund it to the user EOA. See `LotPotCheckoutIntegrator` for a worked example.
+
+## Returning the user's own USDC (SELL flows)
+
+USDC that lands on a proxy in a SELL flow is the user's own money, not fiat-bought USDC, and it **must** be able to go back to the user. The cases:
+
+- the SELL escrow the user moved onto the proxy, while no order holds it;
+- a refund when a SELL is cancelled after PAID (principal and fee, paid to `order.user`);
+- a SELL dispute refund (paid to `order.user`);
+- an insurance payout on a SELL (paid to `order.user`).
+
+The return path is `transferERC20ToIntegrator` followed by a transfer from the integrator to the proxy's `owner()`, in the same transaction. Rules we check in review:
+
+- **Destination fixed to `owner()`.** An operator or keeper may trigger a return but never choose where it goes.
+- **Reserve for open SELLs.** Keep on the proxy what open SELL orders still need, and release it only on a final status read from the Diamond.
+- **Balance-based or per order.** Returning everything above the reserve is fine when fiat-bought USDC never lands on the proxy, that is, BUY orders pay `recipientAddr` (the user's wallet) and `usdcThroughIntegrator` is false. Otherwise, attribute each return to a specific order.
+
+The Diamond fires no integrator callback for SELL orders, so drive returns from events or a user- or keeper-triggered call, not from callbacks.
 
 ## Two distinct roles
 
@@ -70,7 +89,8 @@ function execute(
 - **Caller**: must be `integrator()`. Reverts `OnlyIntegrator` otherwise.
 - **Target restriction**: rejects `target == address(this)` and `target == integrator()` (`TargetNotAllowed`). Prevents recursive self-calls and integrator-to-itself bouncing.
 - **USDC allowance**: if `usdcAllowance > 0`, `forceApprove(usdc, target, usdcAllowance)` is set before the call and reset to `0` after. If `usdcAllowance == 0`, no approval traffic — appropriate for placement-style calls like `IB2BGateway.placeB2BOrder` where the Diamond does not pull USDC.
-- **No auto-refund**: any USDC remaining on the proxy after the call stays there. This is deliberate — the integrator must construct a recovery / credit-redemption path that consumes it via a subsequent `execute`.
+- **No auto-refund**: any USDC remaining on the proxy after the call stays there. This is deliberate — the integrator must construct a recovery / credit-redemption path that consumes it via a subsequent `execute`, or, for the user's own SELL money, a return path to `owner()` (see [Returning the user's own USDC](#returning-the-users-own-usdc-sell-flows)).
+  - The NatSpec on `execute` in `UserProxy.sol` says it refunds "any USDC remainder back to the owner". The code doesn't, and the code is what counts. The comment stays as it is, because editing it would change the canonical proxy's bytecode.
 - **Reentrancy**: `nonReentrant` modifier backed by transient storage (EIP-1153, requires Cancun-era EVM).
 
 ### `sweepERC20(token)`
@@ -120,7 +140,7 @@ function transferERC20ToIntegrator(address token, uint256 amount) external;
 ## What the integrator must not do
 
 - Fork `UserProxy.sol` with modified `execute` or sweep policy. The Diamond will reject the resulting proxy.
-- Allow USDC to be swept back to the user EOA. Even by mistake — this is a security-critical invariant of the protocol.
+- Let fiat-bought USDC reach the user EOA through the proxy. Even by mistake — this is a security-critical invariant of the protocol. (Returning the user's own SELL money to `owner()` is required, not forbidden; see [Returning the user's own USDC](#returning-the-users-own-usdc-sell-flows).)
 - Bypass the per-user salt (e.g. by using a shared "company proxy"). Per-user proxies are how the Diamond meters per-user limits at the proxy level.
 - Change the immutable-args layout. Other consumers (the Diamond's CREATE2 auth, the `owner()` / `integrator()` getters, the `IUsdcSource` resolution) depend on the `[owner(20)][integrator(20)]` byte layout.
 
