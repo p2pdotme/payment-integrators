@@ -1,0 +1,1516 @@
+import { expect } from "chai";
+import { ethers } from "hardhat";
+import { time } from "@nomicfoundation/hardhat-network-helpers";
+import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
+
+describe("KontigoRampIntegrator", function () {
+  let owner: SignerWithAddress;
+  let operator: SignerWithAddress;
+  let user: SignerWithAddress;
+  let merchant: SignerWithAddress;
+  let stranger: SignerWithAddress;
+
+  let usdc: any;
+  let diamond: any;
+  let integ: any;
+  let proxyIface: any; // UserProxy at the user's proxy address
+  let gateway: any; // IB2BGateway ABI (named arguments) at the Diamond
+  let integAddr: string;
+  let diamondAddr: string;
+  let proxyOf: string;
+  let chainId: bigint;
+
+  const U = (n: number | string) => ethers.parseUnits(n.toString(), 6);
+  const VEN = ethers.encodeBytes32String("VEN");
+  const ZERO32 = ethers.ZeroHash;
+  const pubKey = "ab".repeat(64);
+  const CIRCLE = 7n;
+
+  const RAMP_INTENT_TYPES = {
+    RampIntent: [
+      { name: "user", type: "address" },
+      { name: "kind", type: "uint8" },
+      { name: "usdcAmount", type: "uint256" },
+      { name: "currency", type: "bytes32" },
+      { name: "fiatAmountLimit", type: "uint256" },
+      { name: "pubKeyHash", type: "bytes32" },
+      { name: "payoutCommit", type: "bytes32" },
+      { name: "nonce", type: "uint256" },
+      { name: "deadline", type: "uint256" },
+    ],
+  };
+  type Params = {
+    usdcAmount: bigint;
+    currency: string;
+    circleId: bigint;
+    pcConfigId: bigint;
+    fiatAmountLimit: bigint;
+    pubKey: string;
+    payoutCommit: string;
+  };
+
+  // VEN uses positive amounts in whole céntimos.
+  const FIAT = U(45_000);
+  const P = (amount: number, circle = CIRCLE, fiat = FIAT, payoutCommit = ZERO32): Params => ({
+    usdcAmount: U(amount),
+    currency: VEN,
+    circleId: circle,
+    pcConfigId: 49n,
+    fiatAmountLimit: fiat,
+    pubKey,
+    payoutCommit,
+  });
+
+  const domain = () => ({
+    name: "KontigoRampIntegrator",
+    version: "1",
+    chainId,
+    verifyingContract: integAddr,
+  });
+
+  const intentMessage = (
+    who: string,
+    kind: number,
+    p: Params,
+    nonce: bigint,
+    deadline: bigint
+  ) => ({
+    user: who,
+    kind,
+    usdcAmount: p.usdcAmount,
+    currency: p.currency,
+    fiatAmountLimit: p.fiatAmountLimit,
+    pubKeyHash: ethers.keccak256(ethers.toUtf8Bytes(p.pubKey)),
+    payoutCommit: p.payoutCommit,
+    nonce,
+    deadline,
+  });
+
+  /** `signer` signs a RampIntent naming `who` (by default the signer's own address). */
+  const signIntent = (
+    kind: number,
+    p: Params,
+    nonce: bigint,
+    deadline: bigint,
+    signer = user,
+    who = signer.address,
+    verifyingContract = integAddr
+  ) =>
+    signer.signTypedData(
+      { ...domain(), verifyingContract },
+      RAMP_INTENT_TYPES,
+      intentMessage(who, kind, p, nonce, deadline)
+    );
+
+  const bal = (a: string) => usdc.balanceOf(a);
+  const day = async () => BigInt(await time.latest()) / 86400n;
+
+  // Orders are opened only by the operator with the user's signed intent. These
+  // helpers sign a fresh-nonce intent for `signer` and submit it as the operator.
+  let nextNonce = 1000n;
+
+  async function intentFor(kind: number, p: Params, signer = user, target = integ) {
+    const deadline = BigInt(await time.latest()) + 3600n;
+    const nonce = nextNonce++;
+    const sig = await signIntent(
+      kind,
+      p,
+      nonce,
+      deadline,
+      signer,
+      signer.address,
+      await target.getAddress()
+    );
+    return { user: signer.address, nonce, deadline, sig };
+  }
+
+  async function buyFor(p: Params, signer = user, target = integ) {
+    return target.connect(operator).placeBuyFor(p, await intentFor(1, p, signer, target));
+  }
+
+  /** Accept, mark paid and complete a BUY, so it is closed but stays in the daily volume. */
+  async function completeBuy(id: bigint) {
+    await diamond.connect(merchant).simulateOrderAccepted(id);
+    await integ.connect(user).markPaid(id);
+    await diamond.connect(merchant).simulateOrderComplete(id);
+  }
+
+  async function orderIdOf(tx: any, eventName: string, field = "orderId"): Promise<bigint> {
+    const rc = await tx.wait();
+    for (const log of rc.logs) {
+      if (log.address.toLowerCase() !== integAddr.toLowerCase()) continue;
+      const parsed = integ.interface.parseLog(log);
+      if (parsed?.name === eventName) return parsed.args[field];
+    }
+    throw new Error(`no ${eventName} log`);
+  }
+
+  /** The gateway call the user's proxy sent to the Diamond, from its Executed log. */
+  async function diamondCallOf(tx: any) {
+    const rc = await tx.wait();
+    for (const log of rc.logs) {
+      if (log.address.toLowerCase() !== proxyOf.toLowerCase()) continue;
+      const parsed = proxyIface.interface.parseLog(log);
+      if (parsed?.name === "Executed")
+        return gateway.interface.parseTransaction({ data: parsed.args.data });
+    }
+    throw new Error("no Executed log");
+  }
+
+  /** A Diamond error as the user's proxy wraps it: CallFailed(bytes). */
+  const diamondError = (name: string, args: any[] = []) =>
+    diamond.interface.encodeErrorResult(name, args);
+
+  beforeEach(async function () {
+    [owner, operator, user, merchant, stranger] = await ethers.getSigners();
+    chainId = (await ethers.provider.getNetwork()).chainId;
+
+    usdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
+    diamond = await (
+      await ethers.getContractFactory("MockKontigoDiamond")
+    ).deploy(await usdc.getAddress());
+    diamondAddr = await diamond.getAddress();
+    integ = await (
+      await ethers.getContractFactory("KontigoRampIntegrator")
+    ).deploy(
+      diamondAddr,
+      await usdc.getAddress(),
+      ethers.ZeroAddress,
+      owner.address,
+      U(5000),
+      U(20000),
+      U(500000)
+    );
+    integAddr = await integ.getAddress();
+
+    await diamond.registerIntegrator(integAddr, await integ.proxyImpl());
+    await integ.finishPilot();
+    await integ.setCaps(U(1000), U(3000), U(100000), 1);
+    await integ.setOperator(operator.address, true);
+    await integ.setCircle(CIRCLE, true);
+    await integ.connect(operator).setVerified([user.address], true);
+    await usdc.mint(diamondAddr, U(10000));
+
+    proxyOf = await integ.userProxy(user.address);
+    proxyIface = await ethers.getContractAt("UserProxy", proxyOf);
+    gateway = await ethers.getContractAt("IB2BGateway", diamondAddr);
+  });
+
+  describe("BUY: relayed placement, wallet marks paid, merchant completes", function () {
+    let b1: bigint;
+
+    beforeEach(async function () {
+      b1 = await orderIdOf(await buyFor(P(100)), "BuyPlaced");
+    });
+
+    it("places with order.user = proxy and recipientAddr = the user's wallet", async function () {
+      const o = await diamond.getOrdersById(b1);
+      expect(o.user).to.equal(proxyOf);
+      expect(o.recipientAddr).to.equal(user.address);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+    });
+
+    it("markPaid requires acceptance and the user’s wallet", async function () {
+      await expect(integ.connect(user).markPaid(b1))
+        .to.be.revertedWithCustomError(proxyIface, "CallFailed")
+        .withArgs(diamondError("OrderStatusInvalid"));
+      await diamond.connect(merchant).simulateOrderAccepted(b1);
+      await expect(integ.connect(stranger).markPaid(b1)).to.be.revertedWithCustomError(
+        integ,
+        "NotAuthorized"
+      );
+
+      await expect(integ.connect(operator).markPaid(b1)).to.be.revertedWithCustomError(
+        integ,
+        "NotAuthorized"
+      );
+      expect((await integ.recs(b1)).paid).to.equal(false);
+      await integ.connect(user).markPaid(b1);
+      expect((await diamond.getOrdersById(b1)).status).to.equal(2);
+    });
+
+    it("completion pays the user's wallet directly and strands nothing", async function () {
+      await diamond.connect(merchant).simulateOrderAccepted(b1);
+      await integ.connect(user).markPaid(b1);
+      await diamond.connect(merchant).simulateOrderComplete(b1);
+      expect(await bal(user.address)).to.equal(U(100));
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      expect(await bal(integAddr)).to.equal(0n);
+      expect(await bal(proxyOf)).to.equal(0n);
+    });
+  });
+
+  describe("BUY: relayed with an EIP-712 intent, cancelled without callback, reconciled", function () {
+    let dl: bigint;
+    let p2: Params;
+    let sig2: string;
+
+    beforeEach(async function () {
+      // A first BUY that completed: closed, but its 100 USDC stays in today's volume.
+      await completeBuy(await orderIdOf(await buyFor(P(100)), "BuyPlaced"));
+      dl = BigInt(await time.latest()) + 3600n;
+      p2 = P(250);
+      sig2 = await signIntent(1, p2, 1n, dl);
+    });
+
+    it("only an operator can relay, only the signed terms, only once", async function () {
+      const s = { user: user.address, nonce: 1n, deadline: dl, sig: sig2 };
+      await expect(integ.connect(stranger).placeBuyFor(p2, s)).to.be.revertedWithCustomError(
+        integ,
+        "NotAuthorized"
+      );
+      await expect(integ.connect(operator).placeBuyFor(P(251), s)).to.be.revertedWithCustomError(
+        integ,
+        "BadIntent"
+      );
+      await integ.connect(operator).placeBuyFor(p2, s);
+      await expect(integ.connect(operator).placeBuyFor(p2, s)).to.be.revertedWithCustomError(
+        integ,
+        "IntentUsed"
+      );
+      expect(await integ.spentOf(user.address, await day())).to.equal(U(350));
+    });
+
+    it("reconciliation frees a cancelled slot without giving back daily capacity", async function () {
+      const s = { user: user.address, nonce: 1n, deadline: dl, sig: sig2 };
+      const b2 = await orderIdOf(await integ.connect(operator).placeBuyFor(p2, s), "BuyPlaced");
+      await diamond.connect(stranger).simulateOrderCancelledNoCallback(b2);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      await integ.connect(stranger).reconcile(b2);
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      expect(await integ.spentOf(user.address, await day())).to.equal(U(350));
+      await expect(integ.connect(stranger).reconcile(b2)).to.not.emit(integ, "Reconciled");
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+    });
+  });
+
+  describe("Gates", function () {
+    it("refuses a circle that is not allow-listed", async function () {
+      await expect(buyFor(P(10, 9n)))
+        .to.be.revertedWithCustomError(integ, "CircleNotAllowed")
+        .withArgs(9n);
+    });
+
+    it("refuses an order over the per-tx cap", async function () {
+      await expect(buyFor(P(1001))).to.be.revertedWithCustomError(integ, "OverPerTxCap");
+    });
+
+    it("refuses a zero-amount order", async function () {
+      await expect(buyFor(P(0))).to.be.revertedWithCustomError(integ, "OverPerTxCap");
+    });
+
+    it("fails closed when the Diamond's integrator config cannot be read", async function () {
+      await diamond.setConfigReadable(false);
+      await expect(buyFor(P(10))).to.be.revertedWithCustomError(integ, "ConfigUnreadable");
+    });
+
+    it("refuses a user Kontigo has not verified", async function () {
+      await expect(buyFor(P(10), stranger))
+        .to.be.revertedWithCustomError(integ, "NotVerified")
+        .withArgs(stranger.address);
+    });
+
+    it("requires the Diamond to validate the wallet before recording the order", async function () {
+      const p = P(50);
+      const intent = await intentFor(1, p);
+      await diamond.setSkipValidation(true);
+      await expect(integ.connect(operator).placeBuyFor(p, intent)).to.be.revertedWithCustomError(
+        integ,
+        "UnexpectedValidate"
+      );
+      expect(await integ.nonceUsed(user.address, intent.nonce)).to.equal(false);
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+    });
+
+    it("refuses a Diamond that validates a different amount", async function () {
+      await diamond.setTamperValidationAmount(true);
+      await expect(buyFor(P(10)))
+        .to.be.revertedWithCustomError(proxyIface, "CallFailed")
+        .withArgs(integ.interface.encodeErrorResult("UnexpectedValidate", []));
+    });
+
+    it("fails closed on a wrong registration (usdcThroughIntegrator = true)", async function () {
+      await diamond.setUsdcThroughIntegrator(true);
+      await expect(buyFor(P(10))).to.be.revertedWithCustomError(integ, "RoutesThroughIntegrator");
+    });
+
+    it("gates the callbacks on the Diamond", async function () {
+      await expect(integ.connect(stranger).onOrderCancel(1n)).to.be.revertedWithCustomError(
+        integ,
+        "OnlyDiamond"
+      );
+      await expect(
+        integ.connect(stranger).onOrderComplete(1n, proxyOf, U(1), user.address)
+      ).to.be.revertedWithCustomError(integ, "OnlyDiamond");
+      await expect(
+        integ.connect(stranger).validateOrder(proxyOf, U(1), VEN)
+      ).to.be.revertedWithCustomError(integ, "OnlyDiamond");
+    });
+
+    it("operators may pause but only the owner may unpause", async function () {
+      await integ.connect(operator).setPaused(true);
+      await expect(buyFor(P(10))).to.be.revertedWithCustomError(integ, "EntryPaused");
+      await expect(integ.connect(operator).setPaused(false)).to.be.revertedWithCustomError(
+        integ,
+        "NotAuthorized"
+      );
+      await integ.connect(owner).setPaused(false);
+      await expect(buyFor(P(10))).to.not.be.reverted;
+    });
+
+    it("caps can never exceed the immutable ceilings", async function () {
+      await expect(integ.setCaps(U(5001), U(3000), U(100000), 1)).to.be.revertedWithCustomError(
+        integ,
+        "CapAboveCeiling"
+      );
+      await expect(integ.setCaps(U(1000), U(3000), U(500001), 1)).to.be.revertedWithCustomError(
+        integ,
+        "CapAboveCeiling"
+      );
+      await expect(integ.setCaps(U(1000), U(20001), U(100000), 1)).to.be.revertedWithCustomError(
+        integ,
+        "CapAboveCeiling"
+      );
+    });
+  });
+
+  describe("BUY: paid, then cancelled, dispute forwarded, late completion tolerated", function () {
+    let b3: bigint;
+
+    beforeEach(async function () {
+      b3 = await orderIdOf(await buyFor(P(50)), "BuyPlaced");
+      await diamond.connect(merchant).simulateOrderAccepted(b3);
+      await integ.connect(user).markPaid(b3);
+      await diamond.connect(stranger).simulateOrderCancelled(b3);
+    });
+
+    it("onOrderCancel releases the slot", async function () {
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+    });
+
+    it("forwards the dispute through the proxy after the record was closed", async function () {
+      await time.increase(16 * 60);
+      await expect(integ.connect(stranger).raiseDispute(b3, 4821n)).to.be.revertedWithCustomError(
+        integ,
+        "NotAuthorized"
+      );
+      await integ.connect(user).raiseDispute(b3, 4821n);
+      expect(await diamond.buyDisputeStatus(b3)).to.equal(1);
+    });
+
+    it("forwards an appeal through the proxy, for the user or the operator only", async function () {
+      await time.increase(16 * 60);
+      await integ.connect(user).raiseDispute(b3, 4821n);
+      await diamond.simulateDisputeDecision(b3);
+      await expect(integ.connect(stranger).appealDispute(b3)).to.be.revertedWithCustomError(
+        integ,
+        "NotAuthorized"
+      );
+      await expect(integ.connect(operator).appealDispute(b3)).to.emit(integ, "DisputeForwarded");
+      expect(await diamond.disputeTier(b3)).to.equal(2);
+    });
+
+    it("keeps the daily volume of a BUY cancelled after it was marked paid, and counts it once if a dispute completes it", async function () {
+      const slot = BigInt(await time.latest()) / 86400n;
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      expect(await integ.spentOf(user.address, slot)).to.equal(U(50));
+      expect(await integ.globalSpentOf(slot)).to.equal(U(50));
+      await diamond
+        .connect(stranger)
+        .adminCallOnOrderComplete(integAddr, b3, proxyOf, U(50), user.address);
+      expect(await integ.spentOf(user.address, slot)).to.equal(U(50));
+      expect(await integ.globalSpentOf(slot)).to.equal(U(50));
+    });
+
+    it("a dispute that completes the paid, cancelled BUY pays the wallet and leaves the daily volume counted once", async function () {
+      const slot = BigInt(await time.latest()) / 86400n;
+      const before = await bal(user.address);
+      await time.increase(16 * 60);
+      await integ.connect(user).raiseDispute(b3, 4821n);
+      await diamond.simulateDisputeDecision(b3);
+      await diamond.connect(merchant).simulateOrderComplete(b3);
+      expect(await bal(user.address)).to.equal(before + U(50));
+      expect(await integ.spentOf(user.address, slot)).to.equal(U(50));
+      expect(await integ.globalSpentOf(slot)).to.equal(U(50));
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+    });
+
+    it("a repeated callback for a recovered paid order moves no money", async function () {
+      const before = await bal(user.address);
+      await diamond.adminCallOnOrderComplete(integAddr, b3, proxyOf, U(50), user.address);
+      await expect(
+        diamond
+          .connect(stranger)
+          .adminCallOnOrderComplete(integAddr, b3, proxyOf, U(50), user.address)
+      )
+        .to.emit(integ, "LateCallback")
+        .withArgs(b3, true);
+      expect(await bal(user.address)).to.equal(before);
+    });
+  });
+
+  describe("BUY daily volume on cancel", function () {
+    it("a cancelled BUY reserves its placement-day volume even before payment", async function () {
+      const id = await orderIdOf(await buyFor(P(50)), "BuyPlaced");
+      const slot = BigInt(await time.latest()) / 86400n;
+      await diamond.connect(merchant).simulateOrderAccepted(id);
+      await diamond.connect(stranger).simulateOrderCancelled(id);
+      expect(await integ.spentOf(user.address, slot)).to.equal(U(50));
+      expect(await integ.globalSpentOf(slot)).to.equal(U(50));
+    });
+
+    it("a paid BUY closed by reconcile after a silent cancel keeps its daily volume", async function () {
+      const id = await orderIdOf(await buyFor(P(50)), "BuyPlaced");
+      const slot = BigInt(await time.latest()) / 86400n;
+      await diamond.connect(merchant).simulateOrderAccepted(id);
+      await integ.connect(user).markPaid(id);
+      await diamond.connect(stranger).simulateOrderCancelledNoCallback(id);
+      await expect(integ.connect(stranger).reconcile(id)).to.emit(integ, "Reconciled");
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      expect(await integ.spentOf(user.address, slot)).to.equal(U(50));
+    });
+  });
+
+  describe("deposit interface", function () {
+    // Deposit entry points and administrative checks.
+    const PLACE_PARAMS = "(uint256,bytes32,uint256,uint256,uint256,string,bytes32)";
+    const SIGNED = "(address,uint256,uint256,bytes)";
+    const METHODS = [
+      `function placeBuyFor(${PLACE_PARAMS},${SIGNED}) returns (uint256)`,
+      "function markPaid(uint256)",
+      "function markPaidFor(uint256,uint256,bytes)",
+      "function setSuspended(address,bool)",
+      "function cancel(uint256)",
+      "function reconcile(uint256)",
+      "function raiseDispute(uint256,uint256)",
+      "function appealDispute(uint256)",
+      "function setVerified(address[],bool)",
+      "function setPaused(bool)",
+    ];
+    const VIEWS = [
+      "function recs(uint256) view returns (address,uint8,uint64,bool,uint64,uint256,uint256,uint256,bytes32)",
+      "function userProxy(address) view returns (address)",
+      "function verified(address) view returns (bool)",
+      // Verbatim from core-api p2pme-evidence.ts.
+      "function nonceUsed(address user, uint256 nonce) view returns (bool)",
+    ];
+    const EVENTS = [
+      "event BuyPlaced(uint256 indexed orderId, address indexed user, uint256 usdcAmount, uint256 circleId)",
+      "event Reconciled(uint256 indexed orderId, uint8 status)",
+      "event LateCallback(uint256 indexed orderId, bool completed)",
+      "event BuyCompletionObserved(uint256 indexed orderId, address indexed user, uint64 day, uint256 amount, bool recovered)",
+      "event BuyRouteReview(uint256 indexed orderId, address indexed user, uint256 amount)",
+    ];
+    // Contract errors relevant to deposits.
+    const ERRORS = [
+      "error EntryPaused()",
+      "error Suspended(address)",
+      "error AlreadyMarkedPaid()",
+      "error NotVerified(address)",
+      "error Blacklisted(address)",
+      "error CircleNotAllowed(uint256)",
+      "error OverPerTxCap()",
+      "error OverUserDailyCap()",
+      "error OverGlobalDailyCap()",
+      "error TooManyOpenOrders()",
+      "error RoutesThroughIntegrator()",
+      "error ConfigUnreadable()",
+      "error UnexpectedValidate()",
+      "error BadIntent()",
+      "error IntentExpired()",
+
+      "error ZeroFiatAmount()",
+      "error OrderIdInUse(uint256)",
+      "error RenounceDisabled()",
+    ];
+
+    it("exposes the deposit calls and views with their expected signatures and returns", async function () {
+      const expected = new ethers.Interface([...METHODS, ...VIEWS]);
+      expected.forEachFunction((f: any) => {
+        const actual = integ.interface.getFunction(f.selector);
+        expect(actual, `missing ${f.format("sighash")}`).to.not.equal(null);
+        expect(actual.outputs.map((o: any) => o.type)).to.deep.equal(
+          f.outputs.map((o: any) => o.type),
+          f.format("sighash")
+        );
+        expect(actual.stateMutability === "view").to.equal(f.stateMutability === "view");
+      });
+    });
+
+    it("emits the events with the exact field lists and indexing", async function () {
+      const expected = new ethers.Interface(EVENTS);
+      expected.forEachEvent((e: any) => {
+        const actual = integ.interface.getEvent(e.topicHash);
+        expect(actual, `missing ${e.format("sighash")}`).to.not.equal(null);
+        expect(actual.format("full")).to.equal(e.format("full"));
+      });
+    });
+
+    it("exposes deposit error selectors", async function () {
+      const expected = new ethers.Interface(ERRORS);
+      expected.forEachError((e: any) => {
+        expect(integ.interface.getError(e.selector), `missing ${e.format("sighash")}`).to.not.equal(
+          null
+        );
+      });
+    });
+
+    it("hashes RampIntent with core-api's EIP-712 domain and types", async function () {
+      const p = P(123.45, CIRCLE, U(5_678.9));
+      const msg = intentMessage(user.address, 1, p, 42n, 1_900_000_000n);
+      expect(await integ.intentDigest(user.address, 1, p, 42n, 1_900_000_000n)).to.equal(
+        ethers.TypedDataEncoder.hash(domain(), RAMP_INTENT_TYPES, msg)
+      );
+      expect(await integ.INTENT_TYPEHASH()).to.equal(
+        ethers.id(
+          "RampIntent(address user,uint8 kind,uint256 usdcAmount,bytes32 currency,uint256 fiatAmountLimit,bytes32 pubKeyHash,bytes32 payoutCommit,uint256 nonce,uint256 deadline)"
+        )
+      );
+      const eip712 = await integ.eip712Domain();
+      expect(eip712.name).to.equal("KontigoRampIntegrator");
+      expect(eip712.version).to.equal("1");
+      expect(eip712.chainId).to.equal(chainId);
+      expect(eip712.verifyingContract).to.equal(integAddr);
+    });
+
+    it("userProxy is the CREATE2 address the Diamond derives, deployed or not", async function () {
+      expect(await ethers.provider.getCode(proxyOf)).to.equal("0x");
+      await buyFor(P(10));
+      expect(await proxyIface.owner()).to.equal(user.address);
+      expect(await proxyIface.integrator()).to.equal(integAddr);
+    });
+  });
+
+  describe("intent nonce (TC-13: recovering an unknown placement)", function () {
+    it("nonceUsed is false before placement and true after", async function () {
+      const dl = BigInt(await time.latest()) + 3600n;
+      const p = P(25);
+      const sig = await signIntent(1, p, 7n, dl);
+      expect(await integ.nonceUsed(user.address, 7n)).to.equal(false);
+      await integ
+        .connect(operator)
+        .placeBuyFor(p, { user: user.address, nonce: 7n, deadline: dl, sig });
+      expect(await integ.nonceUsed(user.address, 7n)).to.equal(true);
+      expect(await integ.nonceUsed(user.address, 8n)).to.equal(false);
+    });
+
+    it("a reverted placement leaves the nonce unused, so the same signed intent can be re-sent", async function () {
+      const dl = BigInt(await time.latest()) + 3600n;
+      const p = P(25);
+      const s = {
+        user: user.address,
+        nonce: 9n,
+        deadline: dl,
+        sig: await signIntent(1, p, 9n, dl),
+      };
+      await integ.connect(operator).setPaused(true);
+      await expect(integ.connect(operator).placeBuyFor(p, s)).to.be.revertedWithCustomError(
+        integ,
+        "EntryPaused"
+      );
+      expect(await integ.nonceUsed(user.address, 9n)).to.equal(false);
+      await integ.connect(owner).setPaused(false);
+      await integ.connect(operator).placeBuyFor(p, s);
+      expect(await integ.nonceUsed(user.address, 9n)).to.equal(true);
+    });
+
+    it("uses each placement nonce once after the order closes", async function () {
+      const p = P(20);
+      const intent = await intentFor(1, p);
+      const id = await orderIdOf(await integ.connect(operator).placeBuyFor(p, intent), "BuyPlaced");
+      await completeBuy(id);
+      await expect(integ.connect(operator).placeBuyFor(p, intent)).to.be.revertedWithCustomError(
+        integ,
+        "IntentUsed"
+      );
+    });
+    it("an expired intent reverts IntentExpired", async function () {
+      const dl = BigInt(await time.latest()) + 60n;
+      const p = P(25);
+      const s = {
+        user: user.address,
+        nonce: 1n,
+        deadline: dl,
+        sig: await signIntent(1, p, 1n, dl),
+      };
+      await time.increase(120);
+      await expect(integ.connect(operator).placeBuyFor(p, s)).to.be.revertedWithCustomError(
+        integ,
+        "IntentExpired"
+      );
+    });
+
+    it("an intent signed by someone else reverts BadIntent", async function () {
+      const dl = BigInt(await time.latest()) + 3600n;
+      const p = P(25);
+      const s = {
+        user: user.address,
+        nonce: 1n,
+        deadline: dl,
+        sig: await signIntent(1, p, 1n, dl, stranger, user.address),
+      };
+      await expect(integ.connect(operator).placeBuyFor(p, s)).to.be.revertedWithCustomError(
+        integ,
+        "BadIntent"
+      );
+    });
+  });
+
+  describe("placement logs carry the order id core-api reads", function () {
+    // core-api reads topics[1] of the integrator's BuyPlaced log.
+    const placedIface = new ethers.Interface([
+      "event BuyPlaced(uint256 indexed orderId, address indexed user, uint256 usdcAmount, uint256 circleId)",
+    ]);
+
+    async function placedLog(tx: any, name: string) {
+      const rc = await tx.wait();
+      const topic = placedIface.getEvent(name)!.topicHash;
+      const logs = rc.logs.filter(
+        (l: any) => l.address.toLowerCase() === integAddr.toLowerCase() && l.topics[0] === topic
+      );
+      expect(logs).to.have.lengthOf(1);
+      return logs[0];
+    }
+
+    it("BuyPlaced: topics[1] is the Diamond order id the call returned", async function () {
+      const dl = BigInt(await time.latest()) + 3600n;
+      const p = P(80, CIRCLE, U(36000));
+      const s = {
+        user: user.address,
+        nonce: 11n,
+        deadline: dl,
+        sig: await signIntent(1, p, 11n, dl),
+      };
+      const returned = await integ.connect(operator).placeBuyFor.staticCall(p, s);
+      const log = await placedLog(await integ.connect(operator).placeBuyFor(p, s), "BuyPlaced");
+      expect(BigInt(log.topics[1])).to.equal(returned);
+      const ev = placedIface.parseLog(log)!;
+      expect(ev.args.user).to.equal(user.address);
+      expect(ev.args.usdcAmount).to.equal(U(80));
+      expect(ev.args.circleId).to.equal(CIRCLE);
+      const o = await diamond.getOrdersById(returned);
+      expect(o.user).to.equal(proxyOf);
+      expect(o.amount).to.equal(U(80));
+    });
+  });
+  describe("fiatAmountLimit is the exact fiat amount (P2P.me answer 5)", function () {
+    it("forwards the same 300.38 Bs displayed for 3 USDC at 100.123456", async function () {
+      const p = P(3, CIRCLE, 300_380_000n);
+      const call = await diamondCallOf(
+        await integ.connect(operator).placeBuyFor(p, await intentFor(1, p))
+      );
+      expect(call.args.fiatAmountLimit).to.equal(300_380_000n);
+    });
+
+    it("BUY: the Diamond receives exactly the signed fiat; any other value is BadIntent", async function () {
+      const dl = BigInt(await time.latest()) + 3600n;
+      const exact = U(45_123.46);
+      const p = P(100, CIRCLE, exact);
+      const s = {
+        user: user.address,
+        nonce: 21n,
+        deadline: dl,
+        sig: await signIntent(1, p, 21n, dl),
+      };
+      for (const other of [exact - 1n, exact + 1n, 0n]) {
+        await expect(
+          integ.connect(operator).placeBuyFor({ ...p, fiatAmountLimit: other }, s)
+        ).to.be.revertedWithCustomError(integ, "BadIntent");
+      }
+      const call = await diamondCallOf(await integ.connect(operator).placeBuyFor(p, s));
+      expect(call.name).to.equal("placeB2BOrder");
+      expect(call.args.fiatAmountLimit).to.equal(exact);
+      expect(call.args.recipientAddr).to.equal(user.address);
+      expect(call.args.user).to.equal(proxyOf);
+    });
+  });
+  describe("limits", function () {
+    it("over the per-user daily cap reverts OverUserDailyCap", async function () {
+      await integ.setCaps(U(1000), U(1500), U(100000), 1);
+      // The first BUY completes, so the second is limited by the daily volume only.
+      await completeBuy(await orderIdOf(await buyFor(P(1000)), "BuyPlaced"));
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      await expect(buyFor(P(501))).to.be.revertedWithCustomError(integ, "OverUserDailyCap");
+      await expect(buyFor(P(500))).to.not.be.reverted;
+    });
+
+    it("over the integration-wide daily cap reverts OverGlobalDailyCap", async function () {
+      await integ.setCaps(U(1000), U(3000), U(1200), 1);
+      await integ.connect(operator).setVerified([stranger.address], true);
+      await buyFor(P(1000));
+      await expect(buyFor(P(201), stranger)).to.be.revertedWithCustomError(
+        integ,
+        "OverGlobalDailyCap"
+      );
+    });
+
+    it("a second open BUY for the same wallet reverts TooManyOpenOrders", async function () {
+      await buyFor(P(10));
+      await expect(buyFor(P(10))).to.be.revertedWithCustomError(integ, "TooManyOpenOrders");
+    });
+
+    it("setCaps refuses more than one in-flight BUY per wallet", async function () {
+      await expect(integ.setCaps(U(1000), U(3000), U(100000), 2)).to.be.revertedWithCustomError(
+        integ,
+        "CapAboveCeiling"
+      );
+    });
+
+    it("refuses placements when the open order cap is zero", async function () {
+      await integ.setCaps(U(1000), U(3000), U(100000), 0);
+      await expect(buyFor(P(10))).to.be.revertedWithCustomError(integ, "TooManyOpenOrders");
+    });
+    it("a blacklisted user is refused", async function () {
+      const rm = await (await ethers.getContractFactory("MockReputationManager")).deploy();
+      const gated = await (
+        await ethers.getContractFactory("KontigoRampIntegrator")
+      ).deploy(
+        diamondAddr,
+        await usdc.getAddress(),
+        await rm.getAddress(),
+        owner.address,
+        U(5000),
+        U(20000),
+        U(500000)
+      );
+      await diamond.registerIntegrator(await gated.getAddress(), await gated.proxyImpl());
+      await gated.finishPilot();
+      await gated.setCaps(U(1000), U(3000), U(100000), 1);
+      await gated.setCircle(CIRCLE, true);
+      await gated.setOperator(operator.address, true);
+      await gated.setVerified([user.address], true);
+      await rm.setUser(user.address, 5, 1, true);
+      await expect(buyFor(P(10), user, gated))
+        .to.be.revertedWithCustomError(proxyIface, "CallFailed")
+        .withArgs(gated.interface.encodeErrorResult("Blacklisted", [user.address]));
+      await rm.setUser(user.address, 5, 1, false);
+      await expect(buyFor(P(10), user, gated)).to.not.be.reverted;
+    });
+  });
+
+  describe("admin access control", function () {
+    it("owner-only setters refuse everyone else", async function () {
+      for (const call of [
+        () => integ.connect(operator).setCaps(1, 1, 1, 1),
+        () => integ.connect(operator).setOperator(stranger.address, true),
+        () => integ.connect(operator).setCircle(1n, true),
+      ]) {
+        await expect(call()).to.be.revertedWithCustomError(integ, "OwnableUnauthorizedAccount");
+      }
+      await expect(
+        integ.connect(stranger).setVerified([stranger.address], true)
+      ).to.be.revertedWithCustomError(integ, "NotAuthorized");
+      await expect(integ.connect(stranger).setPaused(true)).to.be.revertedWithCustomError(
+        integ,
+        "NotAuthorized"
+      );
+    });
+
+    it("only the user or operator may cancel or dispute", async function () {
+      const id = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      await expect(integ.connect(stranger).cancel(id)).to.be.revertedWithCustomError(
+        integ,
+        "NotAuthorized"
+      );
+      await expect(integ.connect(operator).cancel(id))
+        .to.emit(integ, "CancelRequested")
+        .withArgs(id, operator.address);
+      expect((await diamond.getOrdersById(id)).status).to.equal(4);
+      await expect(integ.connect(user).cancel(999n)).to.be.revertedWithCustomError(
+        integ,
+        "UnknownOrder"
+      );
+      await expect(integ.connect(user).raiseDispute(999n, 1n)).to.be.revertedWithCustomError(
+        integ,
+        "UnknownOrder"
+      );
+    });
+
+    it("the constructor rejects a zero Diamond or USDC", async function () {
+      const F = await ethers.getContractFactory("KontigoRampIntegrator");
+      await expect(
+        F.deploy(
+          ethers.ZeroAddress,
+          await usdc.getAddress(),
+          ethers.ZeroAddress,
+          owner.address,
+          1,
+          1,
+          1
+        )
+      ).to.be.revertedWithCustomError(integ, "ZeroAddress");
+      await expect(
+        F.deploy(diamondAddr, ethers.ZeroAddress, ethers.ZeroAddress, owner.address, 1, 1, 1)
+      ).to.be.revertedWithCustomError(integ, "ZeroAddress");
+    });
+  });
+
+  describe("an open order's record is never overwritten", function () {
+    it("a BUY that comes back with the id of another user's open BUY reverts OrderIdInUse and that order keeps its record", async function () {
+      const b = await orderIdOf(await buyFor(P(100)), "BuyPlaced");
+      await integ.connect(operator).setVerified([stranger.address], true);
+      await diamond.setForceOrderId(b);
+      await expect(buyFor(P(40), stranger))
+        .to.be.revertedWithCustomError(integ, "OrderIdInUse")
+        .withArgs(b);
+      const r = await integ.recs(b);
+      expect(r.user).to.equal(user.address);
+      expect(r.amount).to.equal(U(100));
+    });
+  });
+  describe("a placement needs a positive fiat amount", function () {
+    it("placeBuyFor with fiatAmountLimit 0 reverts ZeroFiatAmount", async function () {
+      const p = P(100, CIRCLE, 0n);
+      await expect(
+        integ.connect(operator).placeBuyFor(p, await intentFor(1, p))
+      ).to.be.revertedWithCustomError(integ, "ZeroFiatAmount");
+    });
+  });
+
+  describe("ownership cannot be renounced", function () {
+    it("renounceOwnership reverts RenounceDisabled and the owner stays", async function () {
+      await expect(integ.connect(owner).renounceOwnership()).to.be.revertedWithCustomError(
+        integ,
+        "RenounceDisabled"
+      );
+      expect(await integ.owner()).to.equal(owner.address);
+    });
+  });
+
+  describe("deposit-only scope", function () {
+    it("exposes no withdrawal, delivery or proxy return entry point", function () {
+      for (const name of [
+        "startSellFor",
+        "restartSell",
+        "deliverPayoutFor",
+        "setSellFeeHeadroom",
+        "sweep",
+        "sellPaused",
+        "escrowedTotal",
+      ]) {
+        expect(integ.interface.hasFunction(name), name).to.equal(false);
+      }
+    });
+    it("only the operator places a signed BUY", async function () {
+      const p = P(10);
+      const intent = await intentFor(1, p);
+      for (const who of [stranger, user]) {
+        await expect(integ.connect(who).placeBuyFor(p, intent)).to.be.revertedWithCustomError(
+          integ,
+          "NotAuthorized"
+        );
+      }
+      expect(await integ.nonceUsed(user.address, intent.nonce)).to.equal(false);
+    });
+    it("lets an accepted order complete while new placements are paused", async function () {
+      const id = await orderIdOf(await buyFor(P(50)), "BuyPlaced");
+      await integ.connect(operator).setPaused(true);
+      await completeBuy(id);
+      expect(await bal(user.address)).to.equal(U(50));
+      await expect(buyFor(P(1))).to.be.revertedWithCustomError(integ, "EntryPaused");
+    });
+    it("reconciles a missed completion without crediting the wallet twice", async function () {
+      const id = await orderIdOf(await buyFor(P(20)), "BuyPlaced");
+      await integ.reconcile(id);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      await diamond.simulateOrderCompleteNoCallback(id);
+      expect(await bal(user.address)).to.equal(U(20));
+      await expect(integ.connect(stranger).reconcile(id))
+        .to.emit(integ, "Reconciled")
+        .withArgs(id, 3);
+      await expect(integ.reconcile(id)).to.not.emit(integ, "Reconciled");
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      expect(await integ.spentOf(user.address, await day())).to.equal(U(20));
+      expect(await bal(user.address)).to.equal(U(20));
+    });
+  });
+
+  describe("the USD 250 / 500 post-pilot limits", function () {
+    beforeEach(async function () {
+      await time.increaseTo(((await day()) + 1n) * 86400n + 10n);
+      await integ.setCaps(U(250), U(500), U(1000), 1);
+    });
+
+    async function expire(callback = true) {
+      const id = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      const placedDay = await day();
+      await diamond.connect(merchant).simulateOrderAccepted(id);
+      if (callback) await diamond.simulateOrderCancelled(id);
+      else {
+        await diamond.simulateOrderCancelledNoCallback(id);
+        await integ.connect(stranger).reconcile(id);
+      }
+      expect(await integ.spentOf(user.address, placedDay)).to.equal(U(250));
+      expect(await integ.globalSpentOf(placedDay)).to.equal(U(250));
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      expect((await integ.recs(id)).user).to.equal(ethers.ZeroAddress);
+      return { id, placedDay };
+    }
+
+    it("blocks the third 250 even if the first expired and was later recovered", async function () {
+      await expect(buyFor(P(250.01))).to.be.revertedWithCustomError(integ, "OverPerTxCap");
+      const { id, placedDay } = await expire();
+      await completeBuy(await orderIdOf(await buyFor(P(250)), "BuyPlaced"));
+      await expect(buyFor(P(250))).to.be.revertedWithCustomError(integ, "OverUserDailyCap");
+      await diamond.simulateOrderComplete(id);
+      await integ.reconcile(id);
+      expect(await bal(user.address)).to.equal(U(500));
+      expect(await integ.spentOf(user.address, placedDay)).to.equal(U(500));
+      expect(await integ.globalSpentOf(placedDay)).to.equal(U(500));
+      await expect(buyFor(P(0.01))).to.be.revertedWithCustomError(integ, "OverUserDailyCap");
+    });
+
+    it("retains the global reservation across wallets and starts a new UTC day independently", async function () {
+      await integ.setCaps(U(250), U(500), U(250), 1);
+      const { id, placedDay } = await expire();
+      await integ.setVerified([stranger.address], true);
+      await expect(buyFor(P(1), stranger)).to.be.revertedWithCustomError(
+        integ,
+        "OverGlobalDailyCap"
+      );
+      await time.increaseTo((placedDay + 1n) * 86400n + 10n);
+      await buyFor(P(250), stranger);
+      await diamond.simulateOrderComplete(id);
+      expect(await integ.globalSpentOf(placedDay)).to.equal(U(250));
+      expect(await integ.globalSpentOf(placedDay + 1n)).to.equal(U(250));
+    });
+
+    for (const nextDay of [false, true])
+      for (const cancel of [false, true])
+        for (const complete of [false, true]) {
+          it(`counts once, next day ${nextDay}, cancellation callback ${cancel}, completion callback ${complete}`, async function () {
+            const { id, placedDay } = await expire(cancel);
+            if (nextDay) await time.increaseTo((placedDay + 1n) * 86400n + 10n);
+            const next = await orderIdOf(await buyFor(P(30)), "BuyPlaced");
+            if (!complete) await diamond.simulateOrderCompleteNoCallback(id);
+            const tx = complete
+              ? diamond.simulateOrderComplete(id)
+              : integ.connect(stranger).reconcile(id);
+            await expect(tx)
+              .to.emit(integ, "BuyCompletionObserved")
+              .withArgs(id, user.address, placedDay, U(250), true);
+            await expect(integ.reconcile(id)).to.not.emit(integ, "BuyCompletionObserved");
+            await expect(
+              diamond.adminCallOnOrderComplete(integAddr, id, proxyOf, U(250), user.address)
+            )
+              .to.emit(integ, "LateCallback")
+              .withArgs(id, true);
+            expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+            expect((await integ.recs(next)).user).to.equal(user.address);
+            for (const [d, v] of [
+              [placedDay, U(nextDay ? 250 : 280)],
+              [placedDay + 1n, U(nextDay ? 30 : 0)],
+            ]) {
+              expect(await integ.spentOf(user.address, d)).to.equal(v);
+              expect(await integ.globalSpentOf(d)).to.equal(v);
+            }
+            expect(await bal(user.address)).to.equal(U(250));
+          });
+        }
+    it("ignores duplicate and unrelated cancellation notifications", async function () {
+      const { id, placedDay } = await expire();
+      await buyFor(P(20));
+      // The same local mock as the original callback, replayed after another placement.
+      await ethers.provider.send("hardhat_setBalance", [diamondAddr, "0xde0b6b3a7640000"]);
+      const callback = await ethers.getImpersonatedSigner(diamondAddr);
+      try {
+        for (const oldId of [id, 9999n]) {
+          await expect(integ.connect(callback).onOrderCancel(oldId))
+            .to.emit(integ, "LateCallback")
+            .withArgs(oldId, false);
+        }
+      } finally {
+        await ethers.provider.send("hardhat_stopImpersonatingAccount", [diamondAddr]);
+      }
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      expect(await integ.spentOf(user.address, placedDay)).to.equal(U(270));
+      expect(await integ.globalSpentOf(placedDay)).to.equal(U(270));
+    });
+
+    it("does not reopen or overwrite an order while its recovery is pending", async function () {
+      const { id, placedDay } = await expire();
+      await expect(integ.connect(user).markPaid(id)).to.be.revertedWithCustomError(
+        integ,
+        "UnknownOrder"
+      );
+      await expect(integ.connect(operator).cancel(id)).to.be.revertedWithCustomError(
+        integ,
+        "UnknownOrder"
+      );
+      await diamond.setForceOrderId(id);
+      await expect(buyFor(P(10))).to.be.revertedWithCustomError(integ, "OrderIdInUse");
+      await expect(
+        diamond.adminCallOnOrderComplete(integAddr, id, proxyOf, U(10), user.address)
+      ).to.be.revertedWithCustomError(integ, "ConfigUnreadable");
+      expect(await integ.globalSpentOf(placedDay)).to.equal(U(250));
+    });
+  });
+  describe("wallet instructions and settlement", function () {
+    const paidTypes = {
+      MarkPaid: [
+        { name: "orderId", type: "uint256" },
+        { name: "deadline", type: "uint256" },
+      ],
+    };
+    const signPaid = (id: bigint, deadline: bigint, signer = user) =>
+      signer.signTypedData(domain(), paidTypes, { orderId: id, deadline });
+    async function accept() {
+      const id = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      await diamond.connect(merchant).simulateOrderAccepted(id);
+      return { id, deadline: BigInt(await time.latest()) + 300n };
+    }
+    it("allows one gas-sponsored payment notice after acceptance and still waits for settlement", async function () {
+      const { id, deadline } = await accept();
+      const sig = await signPaid(id, deadline);
+      await expect(integ.connect(operator).markPaidFor(id, deadline, sig))
+        .to.emit(integ, "BuyPaidMarked")
+        .withArgs(id, operator.address);
+      expect((await diamond.getOrdersById(id)).status).to.equal(2);
+      expect(await bal(user.address)).to.equal(0n);
+      await expect(
+        integ.connect(operator).markPaidFor(id, deadline, sig)
+      ).to.be.revertedWithCustomError(integ, "AlreadyMarkedPaid");
+      await expect(integ.connect(user).markPaid(id)).to.be.revertedWithCustomError(
+        integ,
+        "AlreadyMarkedPaid"
+      );
+      await diamond.simulateOrderComplete(id);
+      expect(await bal(user.address)).to.equal(U(250));
+      await diamond.setForceOrderId(id);
+      await expect(buyFor(P(1))).to.be.revertedWithCustomError(integ, "OrderIdInUse");
+    });
+    it("requires the owner's signature for this order and deadline and a configured relayer", async function () {
+      const { id, deadline } = await accept();
+      const relay = integ.connect(operator);
+      for (const sig of [
+        await signPaid(id + 1n, deadline),
+        await signPaid(id, deadline + 1n),
+        await signPaid(id, deadline, stranger),
+        (await intentFor(1, P(250))).sig,
+      ]) {
+        await expect(relay.markPaidFor(id, deadline, sig)).to.be.revertedWithCustomError(
+          integ,
+          "BadIntent"
+        );
+      }
+      const sig = await signPaid(id, deadline);
+      await expect(
+        integ.connect(stranger).markPaidFor(id, deadline, sig)
+      ).to.be.revertedWithCustomError(integ, "NotAuthorized");
+      await time.increaseTo(deadline + 1n);
+      await expect(relay.markPaidFor(id, deadline, sig)).to.be.revertedWithCustomError(
+        integ,
+        "IntentExpired"
+      );
+      expect((await integ.recs(id)).paid).to.equal(false);
+    });
+    it("keeps acceptance and cancellation under the Diamond's order rules", async function () {
+      const id = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      const deadline = BigInt(await time.latest()) + 300n;
+      const sig = await signPaid(id, deadline);
+      await expect(
+        integ.connect(operator).markPaidFor(id, deadline, sig)
+      ).to.be.revertedWithCustomError(proxyIface, "CallFailed");
+      expect((await integ.recs(id)).paid).to.equal(false);
+      await diamond.simulateOrderCancelled(id);
+      await expect(
+        integ.connect(operator).markPaidFor(id, deadline, sig)
+      ).to.be.revertedWithCustomError(integ, "UnknownOrder");
+    });
+    it("the operator cannot undo a Safe suspension by re-verifying a wallet", async function () {
+      const { id } = await accept();
+      await integ.setSuspended(user.address, true);
+      await integ.setVerified([user.address], false);
+      await integ.connect(operator).setVerified([user.address], true);
+      await expect(
+        integ.connect(operator).setSuspended(user.address, false)
+      ).to.be.revertedWithCustomError(integ, "OwnableUnauthorizedAccount");
+      await integ.connect(user).markPaid(id);
+      await diamond.simulateOrderComplete(id);
+      expect(await bal(user.address)).to.equal(U(250));
+      await expect(buyFor(P(1)))
+        .to.be.revertedWithCustomError(integ, "Suspended")
+        .withArgs(user.address);
+      await integ.setSuspended(user.address, false);
+      await buyFor(P(1));
+    });
+    it("pauses and flags a changed route, never treating the advertised recipient as proof of credit", async function () {
+      const { id } = await accept();
+      await integ.connect(user).markPaid(id);
+      await diamond.setUsdcThroughIntegrator(true);
+      await expect(diamond.simulateOrderComplete(id))
+        .to.emit(integ, "BuyRouteReview")
+        .withArgs(id, user.address, U(250))
+        .and.not.to.emit(integ, "BuyCompletionObserved");
+      expect(await bal(user.address)).to.equal(0n);
+      expect(await bal(integAddr)).to.equal(U(250));
+      expect(await integ.buyPaused()).to.equal(true);
+      expect(integ.interface.hasEvent("BuySettled")).to.equal(false);
+      await diamond.setUsdcThroughIntegrator(false);
+      await expect(integ.reconcile(id)).not.to.emit(integ, "BuyCompletionObserved");
+      await expect(buyFor(P(1))).to.be.revertedWithCustomError(integ, "EntryPaused");
+    });
+    it("does not report normal completion if the settlement route cannot be read", async function () {
+      const { id } = await accept();
+      await diamond.setConfigReadable(false);
+      await expect(diamond.simulateOrderComplete(id)).to.emit(integ, "BuyRouteReview");
+      expect(await integ.buyPaused()).to.equal(true);
+      expect(await bal(user.address)).to.equal(U(250));
+    });
+  });
+  describe("internal pilot", function () {
+    let pilot: any;
+    beforeEach(async () => {
+      pilot = await (
+        await ethers.getContractFactory("KontigoRampIntegrator")
+      ).deploy(
+        diamondAddr,
+        await usdc.getAddress(),
+        ethers.ZeroAddress,
+        owner.address,
+        U(250),
+        U(500),
+        U(1000)
+      );
+      await diamond.registerIntegrator(await pilot.getAddress(), await pilot.proxyImpl());
+      await pilot.setOperator(operator.address, true);
+      await pilot.setCircle(CIRCLE, true);
+      await pilot.setCaps(U(5), U(5), U(100), 1);
+      await pilot.setVerified([user.address], true);
+    });
+
+    it("restricts enrollment to the owner and leaves caps unchanged on exit", async () => {
+      expect(await pilot.pilot()).to.equal(true);
+      await expect(
+        pilot.connect(operator).setVerified([stranger.address], true)
+      ).to.be.revertedWithCustomError(pilot, "NotAuthorized");
+      await pilot.connect(operator).setVerified([user.address], true);
+      await pilot.connect(operator).setVerified([user.address], false);
+      await expect(buyFor(P(5), user, pilot)).to.be.revertedWithCustomError(pilot, "NotVerified");
+      await expect(pilot.connect(operator).finishPilot()).to.be.revertedWithCustomError(
+        pilot,
+        "OwnableUnauthorizedAccount"
+      );
+      await expect(pilot.finishPilot()).to.emit(pilot, "PilotFinished");
+      expect(await pilot.perTxCapUsdc()).to.equal(U(5));
+      expect(await pilot.perUserDayCapUsdc()).to.equal(U(5));
+      await pilot.connect(operator).setVerified([stranger.address], true);
+    });
+
+    it("enforces the 5 USDC pilot limits independently of larger immutable ceilings", async () => {
+      for (const [tx, daily] of [
+        [U(5) + 1n, U(5)],
+        [U(5), U(5) + 1n],
+        [U(250), U(500)],
+      ]) {
+        await expect(pilot.setCaps(tx, daily, U(100), 1)).to.be.revertedWithCustomError(
+          pilot,
+          "CapAboveCeiling"
+        );
+      }
+      await expect(buyFor(P(5.000001), user, pilot)).to.be.revertedWithCustomError(
+        pilot,
+        "OverPerTxCap"
+      );
+      const id = await diamond.getNextOrderId();
+      await buyFor(P(5), user, pilot);
+      await diamond.simulateOrderComplete(id);
+      await expect(buyFor(P(1), user, pilot)).to.be.revertedWithCustomError(
+        pilot,
+        "OverUserDailyCap"
+      );
+    });
+
+    it("requires VEN, circle 7, Pago Móvil channel 49 and whole céntimos", async () => {
+      await pilot.setCircle(14n, true);
+      await expect(buyFor(P(3, 14n), user, pilot)).to.be.revertedWithCustomError(
+        pilot,
+        "CircleNotAllowed"
+      );
+      for (const p of [
+        { ...P(3), currency: ethers.encodeBytes32String("OTHER") },
+        { ...P(3), pcConfigId: 0n },
+        { ...P(3), pcConfigId: 50n },
+      ]) {
+        await expect(buyFor(p, user, pilot)).to.be.revertedWithCustomError(pilot, "InvalidMarket");
+      }
+      await expect(pilot.setMarket(VEN, 50n)).to.be.revertedWithCustomError(pilot, "InvalidMarket");
+      await expect(buyFor(P(3, CIRCLE, 300_370_368n), user, pilot)).to.be.revertedWithCustomError(
+        pilot,
+        "FractionalCent"
+      );
+      await expect(buyFor(P(3, CIRCLE, 300_380_000n), user, pilot)).to.emit(pilot, "BuyPlaced");
+    });
+
+    it("keeps market changes under owner control after the internal pilot", async () => {
+      await pilot.finishPilot();
+      const next = ethers.encodeBytes32String("VEN B2B");
+      await expect(pilot.connect(operator).setMarket(next, 50n)).to.be.revertedWithCustomError(
+        pilot,
+        "OwnableUnauthorizedAccount"
+      );
+      await expect(pilot.setMarket(ZERO32, 50n)).to.be.revertedWithCustomError(
+        pilot,
+        "InvalidMarket"
+      );
+      await expect(pilot.setMarket(next, 0n)).to.be.revertedWithCustomError(pilot, "InvalidMarket");
+      await expect(pilot.setMarket(next, 50n)).to.emit(pilot, "MarketSet").withArgs(next, 50n);
+      await expect(buyFor(P(5), user, pilot)).to.be.revertedWithCustomError(pilot, "InvalidMarket");
+      await buyFor({ ...P(5), currency: next, pcConfigId: 50n }, user, pilot);
+    });
+  });
+
+  describe("manual settlement review", function () {
+    async function mismatch(id: bigint) {
+      const tx = await diamond.completeWithReport(id, U(250) + 1n, U(250), true);
+      await expect(tx).to.emit(diamond, "MockIntegratorCallbackFailed");
+      return tx.hash;
+    }
+
+    it("requires both signers after ownership transfers to a 2-of-2 Safe", async function () {
+      const safe = await (
+        await ethers.getContractFactory("MockSafe")
+      ).deploy([owner.address, stranger.address], 2);
+      const id = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      const hash = await mismatch(id);
+      await integ.transferOwnership(await safe.getAddress());
+      const accept = integ.interface.encodeFunctionData("acceptOwnership");
+      await safe.exec(integAddr, accept, 1);
+      await safe.connect(stranger).exec(integAddr, accept, 1);
+      const resolve = integ.interface.encodeFunctionData("resolveAmountMismatch", [
+        id,
+        U(250),
+        hash,
+        0,
+      ]);
+      await expect(integ.resolveAmountMismatch(id, U(250), hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "OwnableUnauthorizedAccount"
+      );
+      await safe.exec(integAddr, resolve, 2);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      await expect(safe.connect(stranger).exec(integAddr, resolve, 2)).to.emit(
+        integ,
+        "BuyAmountReviewed"
+      );
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      expect(await bal(user.address)).to.equal(U(250));
+    });
+
+    it("requires a readable route and a matching completed order before paying a shortfall", async function () {
+      const id = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      await diamond.setUsdcThroughIntegrator(true);
+      const tx = await diamond.simulateOrderComplete(id);
+      await diamond.setConfigReadable(false);
+      await expect(integ.recoverMisroutedBuy(id, 0n, tx.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "ConfigUnreadable"
+      );
+      await diamond.setConfigReadable(true);
+      await diamond.setUsdcThroughIntegrator(false);
+      await diamond.correctAmount(id, U(5) + 1n);
+      await expect(integ.recoverMisroutedBuy(id, 0n, tx.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "ConfigUnreadable"
+      );
+      expect(await bal(integAddr)).to.equal(U(5));
+      await diamond.correctAmount(id, U(5));
+      await integ.recoverMisroutedBuy(id, 0n, tx.hash, 0);
+      expect(await bal(user.address)).to.equal(U(5));
+    });
+
+    it("holds an inconsistent completed order until the owner confirms the exact wallet credit once", async function () {
+      await time.increaseTo(((await day()) + 1n) * 86400n + 10n);
+      const id = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      const placed = await day();
+      const hash = await mismatch(id);
+      expect(await bal(user.address)).to.equal(U(250));
+      for (let i = 0; i < 2; i++) {
+        await expect(integ.reconcile(id)).to.be.revertedWithCustomError(integ, "ConfigUnreadable");
+      }
+      await time.increaseTo((placed + 1n) * 86400n + 10n);
+      await expect(buyFor(P(1))).to.be.revertedWithCustomError(integ, "TooManyOpenOrders");
+      await expect(integ.resolveAmountMismatch(id, U(250), hash, 0))
+        .to.emit(integ, "BuyAmountReviewed")
+        .withArgs(id, user.address, U(250), U(250) + 1n, hash, 0)
+        .and.not.to.emit(integ, "BuyCompletionObserved")
+        .and.not.to.emit(usdc, "Transfer");
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      expect(await integ.spentOf(user.address, placed)).to.equal(U(250));
+      expect(await integ.globalSpentOf(placed)).to.equal(U(250));
+      expect(await integ.globalSpentOf(placed + 1n)).to.equal(0n);
+      await buyFor(P(5));
+      await expect(integ.resolveAmountMismatch(id, U(250), hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "UnknownOrder"
+      );
+      await integ.reconcile(id);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      expect(await bal(user.address)).to.equal(U(250));
+    });
+
+    it("refuses unverified amounts, wrong recipients, non-owners and non-terminal orders", async function () {
+      const id = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      await expect(
+        integ.resolveAmountMismatch(id, U(250), ethers.id("open"), 0)
+      ).to.be.revertedWithCustomError(integ, "ConfigUnreadable");
+      const hash = await mismatch(id);
+      await expect(
+        integ.connect(operator).resolveAmountMismatch(id, U(250), hash, 0)
+      ).to.be.revertedWithCustomError(integ, "OwnableUnauthorizedAccount");
+      await expect(
+        integ.resolveAmountMismatch(id, U(250), ZERO32, 0)
+      ).to.be.revertedWithCustomError(integ, "InvalidEvidence");
+      await expect(
+        integ.resolveAmountMismatch(id, U(250) - 1n, hash, 0)
+      ).to.be.revertedWithCustomError(integ, "InvalidEvidence");
+      await diamond.setReportedRecipient(id, stranger.address);
+      await expect(integ.resolveAmountMismatch(id, U(250), hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "ConfigUnreadable"
+      );
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+    });
+
+    it("uses normal reconciliation exactly once if the Diamond corrects the amount", async function () {
+      const id = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      const hash = await mismatch(id);
+      await diamond.correctAmount(id, U(250));
+      await expect(integ.resolveAmountMismatch(id, U(250), hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "InvalidEvidence"
+      );
+      await expect(integ.reconcile(id)).to.emit(integ, "BuyCompletionObserved");
+      await expect(integ.reconcile(id)).not.to.emit(integ, "BuyCompletionObserved");
+      expect(await bal(user.address)).to.equal(U(250));
+    });
+
+    it("keeps a successor open when a cancelled BUY later completes with inconsistent reporting", async function () {
+      const id = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      await integ.connect(operator).cancel(id);
+      const second = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      await integ.resolveAmountMismatch(id, U(250), await mismatch(id), 0);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      expect((await integ.recs(second)).user).to.equal(user.address);
+    });
+
+    it("routes two diverted 5 USDC payments only to their own wallets once the direct route is restored", async function () {
+      await time.increaseTo(((await day()) + 1n) * 86400n + 10n);
+      await integ.setVerified([stranger.address], true);
+      const a = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      const b = await orderIdOf(await buyFor(P(5), stranger), "BuyPlaced");
+      await diamond.setUsdcThroughIntegrator(true);
+      const first = await diamond.simulateOrderComplete(a);
+      expect(await integ.buyPaused()).to.equal(true);
+      const second = await diamond.simulateOrderComplete(b);
+      expect(await bal(integAddr)).to.equal(U(10));
+      await expect(integ.recoverMisroutedBuy(a, 0n, first.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "RoutesThroughIntegrator"
+      );
+      await diamond.setUsdcThroughIntegrator(false);
+      await expect(
+        integ.connect(operator).recoverMisroutedBuy(a, 0n, first.hash, 0)
+      ).to.be.revertedWithCustomError(integ, "OwnableUnauthorizedAccount");
+      await expect(integ.recoverMisroutedBuy(a, 0n, first.hash, 0))
+        .to.emit(integ, "BuyShortfallPaid")
+        .withArgs(a, user.address, U(5), 0n, first.hash, 0);
+      expect(await bal(user.address)).to.equal(U(5));
+      expect(await bal(stranger.address)).to.equal(0n);
+      expect(await bal(integAddr)).to.equal(U(5));
+      await expect(integ.recoverMisroutedBuy(a, 0n, second.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "UnknownOrder"
+      );
+      await expect(integ.recoverMisroutedBuy(b, 0n, first.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "InvalidEvidence"
+      );
+      await integ.recoverMisroutedBuy(b, 0n, second.hash, 0);
+      expect(await bal(stranger.address)).to.equal(U(5));
+      expect(await bal(integAddr)).to.equal(0n);
+      expect(await integ.buyPaused()).to.equal(true);
+      expect(await integ.globalSpentOf(await day())).to.equal(U(10));
+    });
+
+    it("limits recovery to the verified shortfall and the balance observed for the incident", async function () {
+      const id = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      await diamond.setUsdcThroughIntegrator(true);
+      const tx = await diamond.completeWithReport(id, U(5), U(2), true);
+      await diamond.setUsdcThroughIntegrator(false);
+      await usdc.mint(integAddr, U(10));
+      for (const credit of [0n, U(5), U(6)]) {
+        await expect(
+          integ.recoverMisroutedBuy(id, credit, tx.hash, 1)
+        ).to.be.revertedWithCustomError(integ, "InvalidEvidence");
+      }
+      await expect(integ.recoverMisroutedBuy(id, U(2), ZERO32, 1)).to.be.revertedWithCustomError(
+        integ,
+        "InvalidEvidence"
+      );
+      await integ.recoverMisroutedBuy(id, U(2), tx.hash, 1);
+      expect(await bal(user.address)).to.equal(U(5));
+      expect(await bal(integAddr)).to.equal(U(10));
+    });
+
+    it("keeps a missed callback reviewable after route restoration, even on a late completion", async function () {
+      const id = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      await integ.connect(operator).cancel(id);
+      await buyFor(P(3));
+      await diamond.setUsdcThroughIntegrator(true);
+      const tx = await diamond.completeWithReport(id, U(5), 0n, false);
+      await diamond.setUsdcThroughIntegrator(false);
+      await expect(integ.connect(stranger).reconcile(id))
+        .to.emit(integ, "BuyRouteReview")
+        .and.not.to.emit(integ, "BuyCompletionObserved");
+      await expect(integ.recoverMisroutedBuy(id, 0n, tx.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "PauseRequired"
+      );
+      await integ.setPaused(true);
+      await integ.recoverMisroutedBuy(id, 0n, tx.hash, 0);
+      await integ.reconcile(id);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      expect(await bal(user.address)).to.equal(U(5));
+    });
+
+    it("keeps the review available if the transfer fails and checks the recorded recipient again", async function () {
+      const id = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      await diamond.setUsdcThroughIntegrator(true);
+      const tx = await diamond.simulateOrderComplete(id);
+      await diamond.setUsdcThroughIntegrator(false);
+      await diamond.setReportedRecipient(id, stranger.address);
+      await expect(integ.recoverMisroutedBuy(id, 0n, tx.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "ConfigUnreadable"
+      );
+      await diamond.setReportedRecipient(id, user.address);
+      await usdc.burn(integAddr, 1n);
+      await expect(integ.recoverMisroutedBuy(id, 0n, tx.hash, 0)).to.be.reverted;
+      await usdc.mint(integAddr, 1n);
+      await integ.recoverMisroutedBuy(id, 0n, tx.hash, 0);
+      expect(await bal(user.address)).to.equal(U(5));
+    });
+
+    it("cannot use a normal completion or an empty incident to move unrelated funds", async function () {
+      const a = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      const first = await diamond.simulateOrderComplete(a);
+      const b = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      await diamond.setConfigReadable(false);
+      const second = await diamond.simulateOrderComplete(b);
+      await diamond.setConfigReadable(true);
+      await usdc.mint(integAddr, U(10));
+      for (const [id, hash] of [
+        [a, first.hash],
+        [b, second.hash],
+        [888n, second.hash],
+      ]) {
+        await expect(integ.recoverMisroutedBuy(id, 0n, hash, 0)).to.be.revertedWithCustomError(
+          integ,
+          "UnknownOrder"
+        );
+      }
+      expect(await bal(integAddr)).to.equal(U(10));
+    });
+  });
+});
