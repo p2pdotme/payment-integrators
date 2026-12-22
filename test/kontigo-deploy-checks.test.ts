@@ -274,6 +274,26 @@ describe("KontigoRampIntegrator deploy checks", function () {
       await expect(preflight(want, 1337)).to.be.rejectedWith(/not a boolean/);
     });
 
+    it("requires a per-order cap above the Diamond's live small-order threshold", async function () {
+      const VEN = ethers.encodeBytes32String("VEN");
+      await diamond.setBuyPrice(VEN, 0n, want.perTx, 0n);
+      await expect(preflight(want, 1337)).to.be.rejectedWith(/small-order threshold/);
+      expect(await failuresOf()).to.match(/small-order threshold/);
+      await diamond.setBuyPrice(VEN, 0n, want.perTx - 1n, 0n);
+      await preflight(want, 1337);
+      expect(await failuresOf()).to.equal("");
+    });
+
+    it("refuses a Diamond that does not answer getSmallOrderThreshold", async function () {
+      const other = await (await ethers.getContractFactory("MockKontigoDiamond")).deploy(want.usdc);
+      const changed = { ...want, diamond: await other.getAddress() };
+      await preflight(changed, 1337);
+      for (const fault of [1, 2]) {
+        await other.setThresholdFault(fault);
+        await expect(preflight(changed, 1337)).to.be.rejectedWith(/getSmallOrderThreshold/);
+      }
+    });
+
     it("refuses a USDC address without code", async function () {
       await expect(preflight({ ...want, usdc: want.operator }, 1337)).to.be.rejectedWith(/USDC/);
     });

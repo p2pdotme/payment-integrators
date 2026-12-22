@@ -29,8 +29,9 @@ import {
  * The dry run and the deploy both refuse, before any transaction: an unknown
  * DRY_RUN value, a zero OWNER_SAFE, a zero operator, a circle id that is not a
  * decimal in [1, 2^256 - 1] or is repeated, a Diamond with no code or that does not
- * answer getIntegratorConfig, a USDC without code or not 6 decimals, a cap above its
- * ceiling, and, on Base mainnet, a USDC other
+ * answer getIntegratorConfig or getSmallOrderThreshold, a USDC without code or not 6
+ * decimals, a cap above its ceiling, a per-order cap that is not above the live small-order
+ * threshold, and, on Base mainnet, a USDC other
  * than the canonical one or a zero ReputationManager. Recheck the Safe policy
  * just before proposing ownership. If this fails, the deployer remains owner.
  *
@@ -77,7 +78,8 @@ import {
  *   PER_TX_CEILING_USDC        immutable. Required
  *   PER_USER_DAY_CEILING_USDC  immutable. Required
  *   GLOBAL_DAY_CEILING_USDC    immutable. Required
- *   PER_TX_CAP_USDC            required, at most 5 or a lower ceiling
+ *   PER_TX_CAP_USDC            required, at most 5 or a lower ceiling, and above the
+ *                              Diamond's small-order threshold
  *   PER_USER_DAY_CAP_USDC      required, at most 5 or a lower ceiling
  *   GLOBAL_DAY_CAP_USDC        required, at most GLOBAL_DAY_CEILING_USDC
  *   MAX_IN_FLIGHT_BUYS         optional, default 1 (contract maximum 1: one open order per user)
@@ -237,7 +239,9 @@ async function main() {
     console.log(`Blacklist decode OK: rmusers(deployer) -> isBlacklisted=${probe[2]}`);
   }
 
-  console.log("Preflight OK: Diamond answers getIntegratorConfig, USDC has 6 decimals.");
+  console.log(
+    "Preflight OK: Diamond config and small-order threshold readable, USDC has 6 decimals."
+  );
 
   if (DRY_RUN) {
     console.log("\nDRY RUN - nothing deployed.");

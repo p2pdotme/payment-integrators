@@ -6,11 +6,34 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { MockDiamond } from "./MockDiamond.sol";
 import { IP2PIntegrator } from "../interfaces/IP2PIntegrator.sol";
 
-/// @dev Model a completed BUY with inconsistent reporting or a missing callback.
+/// @dev Model a completed BUY with inconsistent reporting or a missing callback, and a
+///      small-order threshold that cannot be read.
 contract MockKontigoDiamond is MockDiamond {
     using SafeERC20 for IERC20;
 
+    enum ThresholdFault {
+        None,
+        Reverts,
+        ReturnsNothing
+    }
+    ThresholdFault public thresholdFault;
+    error FunctionNotFound();
+
     constructor(address token) MockDiamond(token) {}
+
+    function setThresholdFault(ThresholdFault fault) external {
+        thresholdFault = fault;
+    }
+
+    function getSmallOrderThreshold(bytes32 currency) external view override returns (uint256) {
+        if (thresholdFault == ThresholdFault.Reverts) revert FunctionNotFound();
+        if (thresholdFault == ThresholdFault.ReturnsNothing) {
+            assembly ("memory-safe") {
+                return(0, 0)
+            }
+        }
+        return smallOrderThresholdOf[currency];
+    }
 
     function completeWithReport(
         uint256 id,

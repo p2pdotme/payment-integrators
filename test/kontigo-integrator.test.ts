@@ -486,12 +486,13 @@ describe("KontigoRampIntegrator", function () {
       "function appealDispute(uint256)",
       "function setVerified(address[],bool)",
       "function setPaused(bool)",
+      "function resolveDeliveredBuy(uint256,uint256,bytes32,uint256)",
     ];
     const VIEWS = [
       "function recs(uint256) view returns (address,uint8,uint64,bool,uint64,uint256,uint256,uint256,bytes32)",
       "function userProxy(address) view returns (address)",
       "function verified(address) view returns (bool)",
-      // Verbatim from core-api p2pme-evidence.ts.
+      // Read by the backend to confirm a placement.
       "function nonceUsed(address user, uint256 nonce) view returns (bool)",
     ];
     const EVENTS = [
@@ -500,6 +501,7 @@ describe("KontigoRampIntegrator", function () {
       "event LateCallback(uint256 indexed orderId, bool completed)",
       "event BuyCompletionObserved(uint256 indexed orderId, address indexed user, uint64 day, uint256 amount, bool recovered)",
       "event BuyRouteReview(uint256 indexed orderId, address indexed user, uint256 amount)",
+      "event BuyDeliveryReviewed(uint256 indexed orderId, address indexed wallet, uint256 verifiedCredit, bytes32 indexed completionTx, uint256 transferLogIndex)",
     ];
     // Contract errors relevant to deposits.
     const ERRORS = [
@@ -510,6 +512,7 @@ describe("KontigoRampIntegrator", function () {
       "error Blacklisted(address)",
       "error CircleNotAllowed(uint256)",
       "error OverPerTxCap()",
+      "error SmallOrderNotSupported(uint256,uint256)",
       "error OverUserDailyCap()",
       "error OverGlobalDailyCap()",
       "error TooManyOpenOrders()",
@@ -555,7 +558,7 @@ describe("KontigoRampIntegrator", function () {
       });
     });
 
-    it("hashes RampIntent with core-api's EIP-712 domain and types", async function () {
+    it("hashes RampIntent with the client's EIP-712 domain and types", async function () {
       const p = P(123.45, CIRCLE, U(5_678.9));
       const msg = intentMessage(user.address, 1, p, 42n, 1_900_000_000n);
       expect(await integ.intentDigest(user.address, 1, p, 42n, 1_900_000_000n)).to.equal(
@@ -656,8 +659,8 @@ describe("KontigoRampIntegrator", function () {
     });
   });
 
-  describe("placement logs carry the order id core-api reads", function () {
-    // core-api reads topics[1] of the integrator's BuyPlaced log.
+  describe("placement logs carry the order id the backend reads", function () {
+    // The backend reads topics[1] of the integrator's BuyPlaced log.
     const placedIface = new ethers.Interface([
       "event BuyPlaced(uint256 indexed orderId, address indexed user, uint256 usdcAmount, uint256 circleId)",
     ]);
@@ -1500,17 +1503,414 @@ describe("KontigoRampIntegrator", function () {
       const second = await diamond.simulateOrderComplete(b);
       await diamond.setConfigReadable(true);
       await usdc.mint(integAddr, U(10));
-      for (const [id, hash] of [
-        [a, first.hash],
-        [b, second.hash],
-        [888n, second.hash],
+      for (const [id, hash, error] of [
+        [a, first.hash, "UnknownOrder"],
+        // The review of an unreadable route can be closed, but nothing arrived to pay out.
+        [b, second.hash, "InvalidEvidence"],
+        [888n, second.hash, "UnknownOrder"],
       ]) {
         await expect(integ.recoverMisroutedBuy(id, 0n, hash, 0)).to.be.revertedWithCustomError(
           integ,
-          "UnknownOrder"
+          error
         );
       }
       expect(await bal(integAddr)).to.equal(U(10));
     });
+  });
+
+  describe("small-order threshold", function () {
+    const PRICE = 100_123_456n;
+    const setThreshold = (threshold: bigint) => diamond.setBuyPrice(VEN, PRICE, threshold, 50_000n);
+    const at = (usdcAmount: bigint): Params => ({ ...P(0), usdcAmount });
+
+    /** A refused placement keeps the nonce, the slot, the volume and the wallet's proxy unused. */
+    async function expectRefused(p: Params, error: string, args: any[] = []) {
+      const intent = await intentFor(1, p);
+      const next = await diamond.getNextOrderId();
+      await expect(integ.connect(operator).placeBuyFor(p, intent))
+        .to.be.revertedWithCustomError(integ, error)
+        .withArgs(...args);
+      expect(await integ.nonceUsed(user.address, intent.nonce)).to.equal(false);
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      expect(await integ.spentOf(user.address, await day())).to.equal(0n);
+      expect(await integ.globalSpentOf(await day())).to.equal(0n);
+      expect(await diamond.getNextOrderId()).to.equal(next);
+      expect((await integ.recs(next)).user).to.equal(ethers.ZeroAddress);
+      expect(await ethers.provider.getCode(proxyOf)).to.equal("0x");
+      return { p, intent };
+    }
+
+    for (const [name, amount] of [
+      ["below", 2_000_000n - 1n],
+      ["exactly at", 2_000_000n],
+    ] as const) {
+      it(`refuses an amount ${name} the threshold and records nothing`, async function () {
+        await setThreshold(U(2));
+        await expectRefused(at(amount), "SmallOrderNotSupported", [amount, U(2)]);
+      });
+    }
+
+    it("places the first amount above the threshold with the exact signed fiat", async function () {
+      await setThreshold(U(2));
+      const p = { ...at(U(2) + 1n), fiatAmountLimit: 200_250_000n };
+      const tx = await buyFor(p);
+      const { args } = await diamondCallOf(tx);
+      expect(args.amount).to.equal(U(2) + 1n);
+      expect(args.fiatAmountLimit).to.equal(200_250_000n);
+      expect(await integ.spentOf(user.address, await day())).to.equal(U(2) + 1n);
+    });
+
+    for (const amount of [2.5, 5]) {
+      it(`places a ${amount} USDC pilot order at the live 2 USDC threshold`, async function () {
+        await setThreshold(U(2));
+        await integ.setCaps(U(5), U(5), U(100), 1);
+        await expect(buyFor(P(amount, CIRCLE, 500_620_000n))).to.emit(integ, "BuyPlaced");
+      });
+    }
+
+    it("follows the Diamond's threshold in both directions for the same signed intent", async function () {
+      await setThreshold(U(3));
+      const { p, intent } = await expectRefused(P(2.5), "SmallOrderNotSupported", [U(2.5), U(3)]);
+      await setThreshold(U(2));
+      const id = await orderIdOf(await integ.connect(operator).placeBuyFor(p, intent), "BuyPlaced");
+      // A later increase does not affect an order that is already open.
+      await setThreshold(U(10));
+      await completeBuy(id);
+      expect(await bal(user.address)).to.equal(U(2.5));
+      await expect(buyFor(P(10)))
+        .to.be.revertedWithCustomError(integ, "SmallOrderNotSupported")
+        .withArgs(U(10), U(10));
+    });
+
+    it("reads the threshold of the order's own currency", async function () {
+      await setThreshold(U(2));
+      await diamond.setBuyPrice(ethers.encodeBytes32String("INR"), PRICE, U(10), 50_000n);
+      await expect(buyFor(P(5))).to.emit(integ, "BuyPlaced");
+    });
+
+    it("accepts any positive amount when the Diamond reports a zero threshold", async function () {
+      await setThreshold(0n);
+      await expect(buyFor(at(1n))).to.emit(integ, "BuyPlaced");
+    });
+
+    for (const [name, fault] of [
+      ["reverts", 1],
+      ["returns no data", 2],
+    ] as const) {
+      it(`refuses placement when the threshold getter ${name}`, async function () {
+        await setThreshold(U(2));
+        await diamond.setThresholdFault(fault);
+        await expectRefused(P(5), "ConfigUnreadable");
+      });
+    }
+
+    it("keeps settling open orders when the threshold getter is unavailable", async function () {
+      const id = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      await diamond.setThresholdFault(1);
+      await completeBuy(id);
+      expect(await bal(user.address)).to.equal(U(5));
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+    });
+  });
+
+  describe("route review attribution and closing", function () {
+    const place = async (who = user, amount = 5) =>
+      orderIdOf(await buyFor(P(amount), who), "BuyPlaced");
+    /** Complete while the Diamond routes to the integrator, then restore the direct route. */
+    async function divert(id: bigint, amount: number, toWallet = 0, notify = false) {
+      await diamond.setUsdcThroughIntegrator(true);
+      const tx = await diamond.completeWithReport(id, U(amount), U(toWallet), notify);
+      await diamond.setUsdcThroughIntegrator(false);
+      return tx;
+    }
+    /** The wallet receives everything directly, but the integrator is not called. */
+    const deliverSilently = (id: bigint) => diamond.simulateOrderCompleteNoCallback(id);
+    const reviewOf = async (id: bigint) => {
+      const r = await integ.routeReviews(id);
+      return { wallet: r.wallet, expected: r.expected, limit: r.limit };
+    };
+    const NO_REVIEW = { wallet: ethers.ZeroAddress, expected: 0n, limit: 0n };
+    const open = (who: SignerWithAddress, expected: bigint, limit = expected) => ({
+      wallet: who.address,
+      expected,
+      limit,
+    });
+
+    beforeEach(async function () {
+      // Keep each case within one UTC day.
+      await time.increaseTo(((await day()) + 1n) * 86400n + 10n);
+      await integ.setVerified([stranger.address], true);
+    });
+
+    it("completes B normally when only A's earlier 5 USDC is in the integrator", async function () {
+      const a = await place(user);
+      const txA = await divert(a, 5, 0, true);
+      expect(await integ.buyPaused()).to.equal(true);
+      await integ.setPaused(false);
+      const b = await place(stranger);
+      await deliverSilently(b);
+      expect(await bal(stranger.address)).to.equal(U(5));
+      expect(await bal(integAddr)).to.equal(U(5));
+
+      await expect(integ.reconcile(b))
+        .to.emit(integ, "BuyCompletionObserved")
+        .withArgs(b, stranger.address, await day(), U(5), false)
+        .and.not.to.emit(integ, "BuyRouteReview");
+      expect(await reviewOf(b)).to.deep.equal(NO_REVIEW);
+      expect(await reviewOf(a)).to.deep.equal(open(user, U(5)));
+
+      await integ.setPaused(true);
+      await integ.recoverMisroutedBuy(a, 0n, txA.hash, 0);
+      await expect(
+        integ.recoverMisroutedBuy(b, 0n, ethers.id("b"), 0)
+      ).to.be.revertedWithCustomError(integ, "UnknownOrder");
+      expect(await bal(user.address)).to.equal(U(5));
+      expect(await bal(stranger.address)).to.equal(U(5));
+      expect(await integ.globalSpentOf(await day())).to.equal(U(10));
+    });
+
+    it("attributes missed callbacks the same way whichever order is reconciled first", async function () {
+      const a = await place(user);
+      const txA = await divert(a, 5);
+      const b = await place(stranger);
+      await deliverSilently(b);
+      // Anyone can choose this sequence. It must not consume A's right to a review.
+      await expect(integ.connect(merchant).reconcile(b)).to.emit(integ, "BuyCompletionObserved");
+      await expect(integ.connect(merchant).reconcile(a))
+        .to.emit(integ, "BuyRouteReview")
+        .withArgs(a, user.address, U(5));
+      expect(await reviewOf(b)).to.deep.equal(NO_REVIEW);
+      expect(await reviewOf(a)).to.deep.equal(open(user, U(5)));
+      await integ.setPaused(true);
+      await integ.recoverMisroutedBuy(a, 0n, txA.hash, 0);
+      expect(await bal(user.address)).to.equal(U(5));
+    });
+
+    it("still reviews a diverted order after an earlier balance was recovered", async function () {
+      const a = await place(user);
+      const txA = await divert(a, 5);
+      await integ.reconcile(a);
+      const b = await place(stranger);
+      const txB = await divert(b, 5);
+      await integ.setPaused(true);
+      await integ.recoverMisroutedBuy(a, 0n, txA.hash, 0);
+      // The balance equals the one at B's placement, but this 5 USDC belongs to B.
+      expect(await bal(integAddr)).to.equal(U(5));
+      await expect(integ.reconcile(b)).to.emit(integ, "BuyRouteReview");
+      await integ.recoverMisroutedBuy(b, 0n, txB.hash, 0);
+      expect(await bal(stranger.address)).to.equal(U(5));
+      expect(await bal(integAddr)).to.equal(0n);
+    });
+
+    it("does not review later orders because of a residual balance", async function () {
+      await usdc.mint(integAddr, 1n);
+      for (let i = 0; i < 3; i++) {
+        const id = await place();
+        await deliverSilently(id);
+        await expect(integ.reconcile(id))
+          .to.emit(integ, "BuyCompletionObserved")
+          .and.not.to.emit(integ, "BuyRouteReview");
+      }
+      expect(await bal(integAddr)).to.equal(1n);
+    });
+
+    it("limits a review to USDC that arrived while the order was open", async function () {
+      await usdc.mint(integAddr, U(10));
+      const id = await place();
+      const tx = await divert(id, 5, 2);
+      await integ.reconcile(id);
+      expect(await reviewOf(id)).to.deep.equal(open(user, U(5), U(3)));
+      await integ.setPaused(true);
+      await expect(integ.recoverMisroutedBuy(id, 0n, tx.hash, 1)).to.be.revertedWithCustomError(
+        integ,
+        "InvalidEvidence"
+      );
+      await integ.recoverMisroutedBuy(id, U(2), tx.hash, 1);
+      expect(await bal(user.address)).to.equal(U(5));
+      expect(await bal(integAddr)).to.equal(U(10));
+    });
+
+    it("never raises a review's limit above the signed amount", async function () {
+      const id = await place();
+      await usdc.mint(integAddr, U(3));
+      await divert(id, 5);
+      await integ.reconcile(id);
+      expect(await reviewOf(id)).to.deep.equal(open(user, U(5)));
+    });
+
+    it("completes normally when a concurrent diversion has already been recovered", async function () {
+      const a = await place(user);
+      const b = await place(stranger);
+      const txA = await divert(a, 5, 0, true);
+      await integ.recoverMisroutedBuy(a, 0n, txA.hash, 0);
+      await deliverSilently(b);
+      await expect(integ.reconcile(b)).to.emit(integ, "BuyCompletionObserved");
+      expect(await reviewOf(b)).to.deep.equal(NO_REVIEW);
+    });
+
+    it("lets the Safe close an ambiguous review once without moving USDC or limits", async function () {
+      // Both orders were open when 5 USDC arrived, so the contract cannot tell them apart.
+      const a = await place(user);
+      const b = await place(stranger);
+      const txA = await divert(a, 5, 0, true);
+      const txB = await deliverSilently(b);
+      await expect(integ.reconcile(b)).to.emit(integ, "BuyRouteReview");
+      expect(await reviewOf(b)).to.deep.equal(open(stranger, U(5)));
+      await integ.recoverMisroutedBuy(a, 0n, txA.hash, 0);
+      await integ.setPaused(false);
+      const successor = await place(stranger, 3);
+      const today = await day();
+      const usage = async () => [
+        await integ.spentOf(stranger.address, today),
+        await integ.globalSpentOf(today),
+        await integ.inFlightBuys(stranger.address),
+        await bal(stranger.address),
+        await bal(integAddr),
+        await integ.buyPaused(),
+      ];
+      const before = await usage();
+
+      await expect(integ.resolveDeliveredBuy(b, U(5), txB.hash, 0))
+        .to.emit(integ, "BuyDeliveryReviewed")
+        .withArgs(b, stranger.address, U(5), txB.hash, 0)
+        .and.not.to.emit(usdc, "Transfer");
+      expect(await usage()).to.deep.equal(before);
+      expect(before.slice(0, 3)).to.deep.equal([U(8), U(13), 1n]);
+      expect((await integ.recs(successor)).user).to.equal(stranger.address);
+      expect(await reviewOf(b)).to.deep.equal(NO_REVIEW);
+
+      await expect(
+        integ.resolveDeliveredBuy(b, U(5), ethers.id("again"), 0)
+      ).to.be.revertedWithCustomError(integ, "UnknownOrder");
+      await integ.setPaused(true);
+      await usdc.mint(integAddr, U(5));
+      await expect(
+        integ.recoverMisroutedBuy(b, 0n, ethers.id("again"), 0)
+      ).to.be.revertedWithCustomError(integ, "UnknownOrder");
+      await expect(integ.reconcile(b)).not.to.emit(integ, "Reconciled");
+      expect(await reviewOf(b)).to.deep.equal(NO_REVIEW);
+    });
+
+    it("closes a review raised by dust and leaves the next order unaffected", async function () {
+      const id = await place();
+      await usdc.mint(integAddr, 1n);
+      const tx = await deliverSilently(id);
+      await integ.reconcile(id);
+      expect(await reviewOf(id)).to.deep.equal(open(user, U(5), 1n));
+      await integ.resolveDeliveredBuy(id, U(5), tx.hash, 0);
+      const next = await place();
+      await deliverSilently(next);
+      await expect(integ.reconcile(next)).to.emit(integ, "BuyCompletionObserved");
+      expect(await bal(integAddr)).to.equal(1n);
+    });
+
+    it("closes the review of a direct delivery whose route could not be read", async function () {
+      const id = await place();
+      await diamond.setConfigReadable(false);
+      const tx = await diamond.simulateOrderComplete(id);
+      expect(await reviewOf(id)).to.deep.equal(open(user, U(5), 0n));
+      await expect(integ.resolveDeliveredBuy(id, U(5), tx.hash, 0)).to.emit(
+        integ,
+        "BuyDeliveryReviewed"
+      );
+      expect(await bal(user.address)).to.equal(U(5));
+    });
+
+    it("accepts only the owner's exact, unused evidence for a matching completed order", async function () {
+      const a = await place(user);
+      const b = await place(stranger);
+      const txA = await divert(a, 5);
+      const txB = await deliverSilently(b);
+      await expect(integ.resolveDeliveredBuy(b, U(5), txB.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "UnknownOrder"
+      );
+      await integ.reconcile(a);
+      await integ.reconcile(b);
+      for (const who of [operator, stranger]) {
+        await expect(
+          integ.connect(who).resolveDeliveredBuy(b, U(5), txB.hash, 0)
+        ).to.be.revertedWithCustomError(integ, "OwnableUnauthorizedAccount");
+      }
+      for (const [credit, hash] of [
+        [0n, txB.hash],
+        [U(5) - 1n, txB.hash],
+        [U(5) + 1n, txB.hash],
+        [U(5), ZERO32],
+      ]) {
+        await expect(integ.resolveDeliveredBuy(b, credit, hash, 0)).to.be.revertedWithCustomError(
+          integ,
+          "InvalidEvidence"
+        );
+      }
+      await diamond.setReportedRecipient(b, user.address);
+      await expect(integ.resolveDeliveredBuy(b, U(5), txB.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "ConfigUnreadable"
+      );
+      await diamond.setReportedRecipient(b, stranger.address);
+      await diamond.correctAmount(b, U(5) + 1n);
+      await expect(integ.resolveDeliveredBuy(b, U(5), txB.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "ConfigUnreadable"
+      );
+      await diamond.correctAmount(b, U(5));
+
+      // One receipt reference serves one resolution, whichever path uses it.
+      await integ.setPaused(true);
+      await integ.recoverMisroutedBuy(a, 0n, txA.hash, 0);
+      await expect(integ.resolveDeliveredBuy(b, U(5), txA.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "InvalidEvidence"
+      );
+      expect(await reviewOf(b)).to.deep.equal(open(stranger, U(5)));
+      await integ.resolveDeliveredBuy(b, U(5), txB.hash, 0);
+    });
+
+    it("cannot pay a diverted order with evidence that already closed another review", async function () {
+      const a = await place(user);
+      const b = await place(stranger);
+      const txA = await divert(a, 5);
+      const txB = await deliverSilently(b);
+      await integ.reconcile(a);
+      await integ.reconcile(b);
+      await integ.resolveDeliveredBuy(b, U(5), txB.hash, 0);
+      await integ.setPaused(true);
+      await expect(integ.recoverMisroutedBuy(a, 0n, txB.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "InvalidEvidence"
+      );
+      await integ.recoverMisroutedBuy(a, 0n, txA.hash, 0);
+      expect(await bal(user.address)).to.equal(U(5));
+      expect(await bal(stranger.address)).to.equal(U(5));
+      expect(await bal(integAddr)).to.equal(0n);
+    });
+
+    for (const diverted of [false, true]) {
+      it(`handles a late completion ${diverted ? "diverted" : "delivered"} without a callback and keeps the successor open`, async function () {
+        await usdc.mint(integAddr, 7n);
+        const id = await place();
+        await integ.connect(operator).cancel(id);
+        const placed = await day();
+        await time.increaseTo((placed + 1n) * 86400n + 10n);
+        const successor = await place(user, 3);
+        const tx = diverted ? await divert(id, 5) : await deliverSilently(id);
+        if (diverted) {
+          await expect(integ.reconcile(id)).to.emit(integ, "BuyRouteReview");
+          await integ.setPaused(true);
+          await integ.recoverMisroutedBuy(id, 0n, tx.hash, 0);
+        } else {
+          await expect(integ.reconcile(id))
+            .to.emit(integ, "BuyCompletionObserved")
+            .withArgs(id, user.address, placed, U(5), true);
+        }
+        expect(await bal(user.address)).to.equal(U(5));
+        expect(await bal(integAddr)).to.equal(7n);
+        expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+        expect((await integ.recs(successor)).user).to.equal(user.address);
+        expect(await integ.spentOf(user.address, placed)).to.equal(U(5));
+        expect(await integ.spentOf(user.address, placed + 1n)).to.equal(U(3));
+      });
+    }
   });
 });

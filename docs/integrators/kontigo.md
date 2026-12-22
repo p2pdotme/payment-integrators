@@ -2,20 +2,25 @@
 
 Kontigo wallet users deposit bolívares by Pago Móvil through the public VEN market.
 The Diamond pays USDC directly to the wallet that authorized the deposit. The
-integrator supports BUY orders only. Deployment is pending internal approval.
-P2P.me accepted the user-signed relay pattern and the mainnet fork test plan
-on 21 December 2026. Contract review and registration are still pending.
+integrator supports BUY orders only. Contract review, deployment and registration
+are pending.
 
 ## Deposit flow
 
-1. The app shows an exact bolívar amount. Core must round the live BUY quote up
+1. The app shows an exact bolívar amount. The backend must round the live BUY quote up
    to a whole céntimo. The wallet signs the amount in millionths of a bolívar. For
    example, at 100.123456 Bs per USDC, a 3 USDC quote gives 300.370368 Bs.
    The wallet must sign `300380000` for the displayed 300.38 Bs.
    Verify the same amount on the order before displaying instructions.
    The contract rejects zero or fractional céntimos for VEN. Each céntimo
-   is 10,000 units of the signed field. If small orders are enabled, read the live fee
-   and threshold before computing fiat. The fee applies at the threshold too.
+   is 10,000 units of the signed field.
+   Quote only amounts above the Diamond's live `getSmallOrderThreshold(currency)`.
+   At or below it the Diamond adds a fee, so the merchant would expect more fiat
+   than the wallet signed. The contract reads the threshold in the placement
+   transaction and reverts with `SmallOrderNotSupported(amount, threshold)`.
+   A threshold of zero means the Diamond adds no such fee. If it cannot be read,
+   placement reverts with `ConfigUnreadable`. The contract never calculates a fee
+   or adjusts the signed amount.
 2. The wallet signs a `RampIntent` for this chain and integrator, domain version
    `1`, kind `1`, with a single-use nonce and a deadline. The existing client sets
    the reserved `payoutCommit` field to zero. Kontigo performs its own KYC
@@ -24,7 +29,7 @@ on 21 December 2026. Contract review and registration are still pending.
    `userProxy(wallet)` before calling `placeBuyFor`. Route the pilot to VEN
    circle 7 with Pago Móvil configuration 49. Circle 14 is paused. Check
    `getExchangeStatus`, `isCurrencySupported` and `getCircle`, then call
-   `getAssignableMerchantsFromCircle` with the proxy and fee-adjusted fiat
+   `getAssignableMerchantsFromCircle` with the proxy and the signed fiat
    amount. If no merchant qualifies, skip placement. Repeat the same check
    for each retry, including circle 7 when it remains eligible.
 3. The wallet's canonical `UserProxy` is the order user. The Diamond must call
@@ -78,46 +83,67 @@ against the day of placement, indexed by `floor(block.timestamp / 86400)`.
 - `BuyCompletionObserved` reports the original day, amount and whether a
   cancellation was previously recorded. If the route is unreadable or indirect
   at completion, the contract pauses new deposits and emits `BuyRouteReview`.
-  A later route read cannot prove where an earlier transfer went. The provider
+  A later route read cannot prove where an earlier transfer went, so `reconcile`
+  also checks whether any USDC reached the integrator after the order was placed.
+  If none did, the order completes normally, whatever balance was already there.
+  If some did and a balance remains, the order goes to manual review. The provider
   has agreed to keep routing and cancellation settings unchanged unless
   Kontigo requests a change. Keep direct delivery enabled through any migration.
 
 ## Manual review of a completed BUY
 
-Confirm the exception process with P2P.me before deployment. Keep the deposit
-in manual review until the actual USDC transfers have been matched. For both
-paths the owner must match the finalized Base receipt to the original order,
-integrator, proxy, signing wallet, token and signed amount. Check all prior
-wallet credits. Use the transaction hash and the USDC Transfer log index in
-the block. The contract checks order identity and terminal status against the
-Diamond and rejects reuse of that pair. Only the Safe can attest to the receipt
-contents after handoff. The EVM cannot read historical logs by hash.
+Each `BuyRouteReview` opens one record in `routeReviews(orderId)`. Its `limit` is
+the most USDC that could belong to the order. It is not evidence that the order
+settled in the integrator. Keep the deposit in manual review until the actual
+USDC transfers have been matched with P2P.me.
 
-- **Incorrect reported amount.** A mismatched callback or getter fails the
-  automatic path. Ask P2P.me to correct the Diamond first. If corrected, call
-  `reconcile`. If it still differs and the original wallet received the full
-  signed amount, the Safe may call `resolveAmountMismatch` with that credit
-  and its transfer reference. This emits `BuyAmountReviewed` and closes the
-  original record once. It moves no tokens, preserves daily usage and leaves
-  any newer order alone.
+| Checked by the contract                                                                                                         | Verified off-chain by the Safe                                                 |
+| ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| The Diamond reports the order as a completed BUY from this integrator, with the original proxy, wallet, currency and amount[^1] | The finalized receipt contains the USDC transfer, with its token and recipient |
+| The caller is the owner, and the order and receipt reference have not been resolved before                                      | The transfer belongs to this order and not to another one                      |
+| A payment goes only to the original wallet, within the signed amount and the review limit                                       | Every amount already credited to the wallet, including parallel reimbursements |
+
+[^1]: For an incorrect reported amount, the contract requires the difference instead.
+
+The receipt reference is the transaction hash and the USDC Transfer log index in
+the block. The EVM cannot read historical logs, so the contract stores the
+reference and rejects its reuse on every path below. It does not validate it.
+
+- **Full delivery to the wallet.** If the original wallet received the full signed
+  amount, the Safe calls `resolveDeliveredBuy` with that credit and its transfer
+  reference. This emits `BuyDeliveryReviewed` and closes the review once. It moves
+  no tokens and changes no daily usage, open slot or newer order. It is final. The
+  order can no longer be paid by `recoverMisroutedBuy`. Close these reviews
+  promptly, because an open one still allows a payment.
 - **USDC delivered to the integrator.** Pause new buys and coordinate the
   restoration of direct routing with P2P.me. Reconcile every affected order,
-  including cancelled orders and completions without a callback. An unexplained
-  balance at reconciliation can trigger `BuyRouteReview` even after restoration.
-  A balance is shared across orders and cannot prove a particular delivery.
-  Verify the USDC transfer *to the integrator* for this order, confirm there is
-  no parallel reimbursement, and document the actual amount already received
-  by the original wallet. Only if the remaining shortfall matches the diverted
-  funds may the Safe call `recoverMisroutedBuy` with the amount previously
-  credited and the diverted transfer reference. The contract requires a pause,
-  restored direct routing and a matching completed BUY. It sends the difference
-  once to the original wallet, capped by the signed amount and the balance
-  observed at review. Verify the resulting transfer and `BuyShortfallPaid`
-  before closing the case. There is no general withdrawal function.
+  including cancelled orders and completions without a callback. Verify the USDC
+  transfer _to the integrator_ for this order, confirm there is no parallel
+  reimbursement, and document the amount already received by the original wallet.
+  Only if the remaining shortfall matches the diverted funds may the Safe call
+  `recoverMisroutedBuy` with the amount previously credited and the diverted
+  transfer reference. The contract requires a pause, restored direct routing and
+  a matching completed BUY. It sends the difference once to the original wallet,
+  capped by the signed amount and the review limit. Verify the resulting transfer
+  and `BuyShortfallPaid` before closing the case.
+- **Incorrect reported amount.** The Diamond writes a BUY amount once, at
+  placement, and P2P.me cannot correct it afterwards. A mismatch is not expected
+  with the current Diamond. If a callback or getter still differs from the signed
+  amount, the automatic path fails and the slot stays open. If the original wallet
+  received the full signed amount, the Safe may call `resolveAmountMismatch` with
+  that credit and its transfer reference. This emits `BuyAmountReviewed` and closes
+  the original record once. It moves no tokens, preserves daily usage and leaves
+  any newer order alone.
+
+`reconcile` sends an order to review when USDC reached the integrator after its
+placement and a balance remains, even if that USDC belongs to another order or is
+an unsolicited transfer. The contract cannot tell these apart. USDC that was
+already there at placement does not open a review by itself. There is no general withdrawal function, so USDC that
+matches no verified shortfall stays in the integrator.
 
 If either the attribution or amount remains unclear, keep the case open and
-contact P2P.me. Never infer payment from an event or balance alone. A combined
-amount mismatch and misroute requires correcting the Diamond before a payout.
+contact P2P.me. Never infer payment from an event or balance alone. The contract
+has no payout for an order with both an incorrect amount and a misrouted transfer.
 
 ## Operations
 
@@ -160,8 +186,10 @@ The requested network must match the RPC chain ID in every mode. Set
 explicitly. The initial deployment and verification require `CIRCLE_IDS=7`,
 VEN, channel 49 and a maximum of 5 USDC per order and per wallet per UTC
 day. The global daily cap must be agreed separately. The immutable ceilings
-are separate from these operating caps. A cancelled 5 USDC test can use the
-entire daily allowance of a pilot wallet.
+are separate from these operating caps. The script refuses a per-order cap at or
+below the Diamond's live small-order threshold, or a Diamond that does not report
+one. A cancelled 5 USDC test can use the entire daily allowance of a pilot wallet.
+Tests of 2.50 USDC leave room for one retry while they stay above the threshold.
 
 After internal approval to open access, the Safe can call `finishPilot()`
 once to allow new operator attestations. Leaving pilot mode is permanent,
@@ -170,7 +198,8 @@ The Safe can separately raise operating caps within the immutable ceilings.
 The intended product limits are 250 USDC per order and 500 USDC per wallet
 per UTC day. For a later market, the Safe can change the currency and channel
 with `setMarket` and update the circle allowlist with `setCircle` while
-entries are paused. Keep the payment route direct for existing orders.
+entries are paused. The whole-céntimo check applies only to the code `VEN`.
+Keep the payment route direct for existing orders.
 
 Mainnet requires `OWNER_SAFE`. Whenever this address is supplied, set
 `OWNER_SAFE_SIGNERS` to the approved comma-separated addresses and

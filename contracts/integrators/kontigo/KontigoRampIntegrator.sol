@@ -12,6 +12,7 @@ import { Ownable, Ownable2Step } from "@openzeppelin/contracts/access/Ownable2St
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { EIP712 } from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
 interface IReputationManagerView {
     /// @dev Third return value is the user-level blacklist flag.
@@ -66,13 +67,14 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         bool cancelled;
         uint256 amount;
         bytes32 currency;
+        uint256 receivedBefore; // total USDC this contract had received at placement
     }
 
     struct RouteReview {
         address wallet;
         bytes32 currency;
         uint256 expected;
-        uint256 limit;
+        uint256 limit; // most USDC that could belong to this order, not proof that it does
     }
 
     // ─── Errors ──────────────────────────────────────────────────────
@@ -85,6 +87,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     error Blacklisted(address user);
     error CircleNotAllowed(uint256 circleId);
     error OverPerTxCap();
+    /// @dev The Diamond adds a fee to orders at or below this threshold.
+    error SmallOrderNotSupported(uint256 amount, uint256 threshold);
     error OverUserDailyCap();
     error OverGlobalDailyCap();
     error TooManyOpenOrders();
@@ -127,6 +131,14 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         address indexed wallet,
         uint256 verifiedCredit,
         uint256 reported,
+        bytes32 indexed completionTx,
+        uint256 transferLogIndex
+    );
+    /// @notice The owner attested full delivery to the wallet. No USDC moved.
+    event BuyDeliveryReviewed(
+        uint256 indexed orderId,
+        address indexed wallet,
+        uint256 verifiedCredit,
         bytes32 indexed completionTx,
         uint256 transferLogIndex
     );
@@ -188,6 +200,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     mapping(uint256 => Buy) private _buys;
     /// @notice A candidate for manual review. The balance alone cannot establish entitlement.
     mapping(uint256 => RouteReview) public routeReviews;
+    /// @dev Recovery is the only USDC outflow. Balance plus this sum never decreases.
+    uint256 private _recoveredUsdc;
     mapping(bytes32 => bool) private _usedTransfers;
     mapping(address => address) public proxyOwner;
     mapping(address => uint256) public inFlightBuys;
@@ -254,6 +268,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         (bool readable, bool direct) = _readRoute();
         if (!readable) revert ConfigUnreadable();
         if (!direct) revert RoutesThroughIntegrator();
+        _requireNoSmallOrderFee(p.usdcAmount, p.currency);
         address proxy = _ensureProxy(user);
 
         _placing = keccak256(abi.encode(user, p.usdcAmount, p.currency));
@@ -282,7 +297,15 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
 
         if (_seenOrder[orderId]) revert OrderIdInUse(orderId);
         _seenOrder[orderId] = true;
-        _buys[orderId] = Buy(user, day, false, false, p.usdcAmount, p.currency);
+        _buys[orderId] = Buy(
+            user,
+            day,
+            false,
+            false,
+            p.usdcAmount,
+            p.currency,
+            usdc.balanceOf(address(this)) + _recoveredUsdc
+        );
         inFlightBuys[user] = 1;
         spentOf[user][day] += p.usdcAmount;
         globalSpentOf[day] += p.usdcAmount;
@@ -436,19 +459,15 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
             buyPaused = true;
             emit PausedSet(true);
         }
-        // Reconciliation can run after the original route has been restored. Treat an
-        // unexplained balance as a reason to review, never as proof or a reason to pause.
+        // Reconciliation can run after the original route has been restored. If no USDC has
+        // arrived here since placement, this order did not settle here. Any arrival is a
+        // reason to review, never proof: it may belong to another order or be a stray transfer.
         if (!direct || reconciling) {
             uint256 balance = usdc.balanceOf(address(this));
-            if (balance != 0) {
-                routeReviews[orderId] = RouteReview(
-                    order.user,
-                    order.currency,
-                    amount,
-                    balance < amount ? balance : amount
-                );
-            }
-            if (!direct || balance != 0) {
+            uint256 arrived = balance + _recoveredUsdc - order.receivedBefore;
+            uint256 limit = Math.min(amount, Math.min(arrived, balance));
+            if (!direct || limit != 0) {
+                routeReviews[orderId] = RouteReview(order.user, order.currency, amount, limit);
                 emit BuyRouteReview(orderId, order.user, amount);
                 return;
             }
@@ -480,6 +499,29 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         );
     }
 
+    /// @notice Close a route review once, after the owner verifies full delivery to the wallet.
+    /// @dev The contract checks the order and the unused reference. The Safe checks the receipt
+    ///      off-chain. No funds move and no limit, slot or later order changes. This is final:
+    ///      the order can no longer be paid by `recoverMisroutedBuy`.
+    function resolveDeliveredBuy(
+        uint256 orderId,
+        uint256 verifiedCredit,
+        bytes32 completionTx,
+        uint256 transferLogIndex
+    ) external onlyOwner nonReentrant {
+        RouteReview memory review = _matchedReview(orderId);
+        if (verifiedCredit != review.expected) revert InvalidEvidence();
+        _consumeTransfer(completionTx, transferLogIndex);
+        delete routeReviews[orderId];
+        emit BuyDeliveryReviewed(
+            orderId,
+            review.wallet,
+            verifiedCredit,
+            completionTx,
+            transferLogIndex
+        );
+    }
+
     /// @notice Send a reviewed BUY shortfall once, only to its original signing wallet.
     /// @dev While paused and after restoring direct routing, the Safe attests the completion
     ///      transfer to this integrator and all amounts already credited to the wallet.
@@ -489,19 +531,17 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         bytes32 completionTx,
         uint256 transferLogIndex
     ) external onlyOwner nonReentrant {
-        RouteReview memory review = routeReviews[orderId];
-        if (review.wallet == address(0)) revert UnknownOrder();
+        RouteReview memory review = _matchedReview(orderId);
         if (!buyPaused) revert PauseRequired();
         (bool readable, bool direct) = _readRoute();
         if (!readable) revert ConfigUnreadable();
         if (!direct) revert RoutesThroughIntegrator();
-        if (_completedAmount(orderId, review.wallet, review.currency) != review.expected)
-            revert ConfigUnreadable();
         if (previouslyCredited >= review.expected) revert InvalidEvidence();
         uint256 shortfall = review.expected - previouslyCredited;
         if (shortfall > review.limit) revert InvalidEvidence();
         _consumeTransfer(completionTx, transferLogIndex);
         delete routeReviews[orderId];
+        _recoveredUsdc += shortfall;
         usdc.safeTransfer(review.wallet, shortfall);
         emit BuyShortfallPaid(
             orderId,
@@ -511,6 +551,14 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
             completionTx,
             transferLogIndex
         );
+    }
+
+    /// @dev An open review whose order still reads as completed with the same terms.
+    function _matchedReview(uint256 orderId) internal view returns (RouteReview memory review) {
+        review = routeReviews[orderId];
+        if (review.wallet == address(0)) revert UnknownOrder();
+        if (_completedAmount(orderId, review.wallet, review.currency) != review.expected)
+            revert ConfigUnreadable();
     }
 
     function _completedAmount(
@@ -724,6 +772,17 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
             word1 := mload(add(out, 0x40))
         }
         return (true, word1 == 0);
+    }
+
+    /// @dev At or below its threshold the Diamond adds a fee, so the merchant would expect more
+    ///      fiat than the wallet signed. Read in the placement transaction. Zero means no fee.
+    function _requireNoSmallOrderFee(uint256 amount, bytes32 currency) internal view {
+        (bool ok, bytes memory out) = diamond.staticcall(
+            abi.encodeWithSignature("getSmallOrderThreshold(bytes32)", currency)
+        );
+        if (!ok || out.length < 32) revert ConfigUnreadable();
+        uint256 threshold = abi.decode(out, (uint256));
+        if (amount <= threshold) revert SmallOrderNotSupported(amount, threshold);
     }
 
     function _ensureProxy(address user) internal returns (address proxy) {

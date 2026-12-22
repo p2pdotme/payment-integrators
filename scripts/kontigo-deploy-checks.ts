@@ -172,6 +172,32 @@ export async function readConfig(diamond: string, integrator: string, blockTag?:
   };
 }
 
+/** The integrator refuses orders at or below this Diamond value, and every order when it
+ *  cannot read it, so a deployment needs an answer and a cap above it. */
+async function checkSmallOrderThreshold(
+  want: Pick<DeployExpectation, "diamond" | "perTx">,
+  blockTag?: number
+): Promise<void> {
+  const diamond = new ethers.Contract(
+    want.diamond,
+    ["function getSmallOrderThreshold(bytes32) view returns (uint256)"],
+    ethers.provider
+  );
+  let threshold: bigint;
+  try {
+    threshold = await diamond.getSmallOrderThreshold(ethers.encodeBytes32String("VEN"), {
+      blockTag,
+    });
+  } catch (error) {
+    throw new Error(`Diamond ${want.diamond} did not answer getSmallOrderThreshold: ${error}`);
+  }
+  if (want.perTx <= threshold)
+    throw new Error(
+      `PER_TX_CAP_USDC must be above the Diamond's small-order threshold of ` +
+        `${ethers.formatUnits(threshold, 6)} USDC`
+    );
+}
+
 export function assertNetwork(name: string, chainId: number): void {
   const expected = name === "base" ? 8453 : name === "baseSepolia" ? 84532 : undefined;
   if (!expected) throw new Error(`Unsupported network ${name}`);
@@ -264,6 +290,7 @@ export async function preflight(want: DeployExpectation, chainId: number): Promi
     throw new Error(`No code at DIAMOND_ADDRESS ${want.diamond}`);
   }
   await readConfig(want.diamond, ethers.ZeroAddress);
+  await checkSmallOrderThreshold(want);
   if ((await ethers.provider.getCode(want.usdc)) === "0x") {
     throw new Error(`No code at USDC_ADDRESS ${want.usdc}`);
   }
@@ -476,6 +503,7 @@ export async function checkDeployed(
   const failures: string[] = mainnetRules(opts.chainId, want);
   try {
     await checkPilot(want, opts.chainId, head);
+    await checkSmallOrderThreshold(want, head);
   } catch (error) {
     failures.push(String(error));
   }

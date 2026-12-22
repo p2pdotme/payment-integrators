@@ -850,7 +850,7 @@ contract MockDiamond {
             });
     }
 
-    function getSmallOrderThreshold(bytes32 currency) external view returns (uint256) {
+    function getSmallOrderThreshold(bytes32 currency) external view virtual returns (uint256) {
         return smallOrderThresholdOf[currency];
     }
 
