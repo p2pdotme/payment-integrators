@@ -725,6 +725,10 @@ describe("KontigoRampIntegrator", function () {
       expect(call.args.fiatAmountLimit).to.equal(exact);
       expect(call.args.recipientAddr).to.equal(user.address);
       expect(call.args.user).to.equal(proxyOf);
+      expect(call.args.circleId).to.equal(p.circleId);
+      expect(call.args.preferredPaymentChannelConfigId).to.equal(p.pcConfigId);
+      expect(call.args.pubKey).to.equal(p.pubKey);
+      expect(call.args.currency).to.equal(p.currency);
     });
   });
   describe("limits", function () {
@@ -1161,6 +1165,40 @@ describe("KontigoRampIntegrator", function () {
       expect(await bal(user.address)).to.equal(U(250));
     });
   });
+  describe("wallets with code", function () {
+    /** Places and marks paid through the operator, with `signer` signing for `wallet`. */
+    async function relay(wallet: string, signer: any, paidSigner = signer) {
+      await integ.connect(operator).setVerified([wallet], true);
+      const p = P(250);
+      const deadline = BigInt(await time.latest()) + 3600n;
+      const nonce = nextNonce++;
+      const sig = await signIntent(1, p, nonce, deadline, signer, wallet);
+      const signed = { user: wallet, nonce, deadline, sig };
+      const id = await orderIdOf(await integ.connect(operator).placeBuyFor(p, signed), "BuyPlaced");
+      await diamond.connect(merchant).simulateOrderAccepted(id);
+      const types = {
+        MarkPaid: [
+          { name: "orderId", type: "uint256" },
+          { name: "deadline", type: "uint256" },
+        ],
+      };
+      const paid = await paidSigner.signTypedData(domain(), types, { orderId: id, deadline });
+      await integ.connect(operator).markPaidFor(id, deadline, paid);
+      await diamond.connect(merchant).simulateOrderComplete(id);
+      expect(await bal(wallet)).to.equal(U(250));
+    }
+
+    it("accepts an ERC-1271 account's signatures and refuses another key's", async function () {
+      const factory = await (
+        await ethers.getContractFactory("Account1271Factory")
+      ).deploy(stranger.address);
+      const account = await factory["getAddress(address,uint256)"](user.address, 0n);
+      await factory.createAccount(user.address, 0n);
+      await expect(relay(account, stranger)).to.be.revertedWithCustomError(integ, "BadIntent");
+      await relay(account, user);
+    });
+  });
+
   describe("internal pilot", function () {
     let pilot: any;
     beforeEach(async () => {
@@ -1386,6 +1424,20 @@ describe("KontigoRampIntegrator", function () {
       await expect(integ.reconcile(id)).to.emit(integ, "BuyCompletionObserved");
       await expect(integ.reconcile(id)).not.to.emit(integ, "BuyCompletionObserved");
       expect(await bal(user.address)).to.equal(U(250));
+    });
+
+    it("refuses a transfer reference that already closed another mismatched order", async function () {
+      const first = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      const used = await mismatch(first);
+      await integ.resolveAmountMismatch(first, U(250), used, 0);
+      const second = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      const own = await mismatch(second);
+      await expect(
+        integ.resolveAmountMismatch(second, U(250), used, 0)
+      ).to.be.revertedWithCustomError(integ, "InvalidEvidence");
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      await integ.resolveAmountMismatch(second, U(250), own, 0);
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
     });
 
     it("keeps a successor open when a cancelled BUY later completes with inconsistent reporting", async function () {
