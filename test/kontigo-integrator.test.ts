@@ -276,7 +276,11 @@ describe("KontigoRampIntegrator", function () {
       const b2 = await orderIdOf(await integ.connect(operator).placeBuyFor(p2, s), "BuyPlaced");
       await diamond.connect(stranger).simulateOrderCancelledNoCallback(b2);
       expect(await integ.inFlightBuys(user.address)).to.equal(1n);
-      await integ.connect(stranger).reconcile(b2);
+      await expect(integ.connect(stranger).reconcile(b2))
+        .to.emit(integ, "BuyCancelled")
+        .withArgs(b2, user.address)
+        .and.to.emit(integ, "Reconciled")
+        .withArgs(b2, 4);
       expect(await integ.inFlightBuys(user.address)).to.equal(0n);
       expect(await integ.spentOf(user.address, await day())).to.equal(U(350));
       await expect(integ.connect(stranger).reconcile(b2)).to.not.emit(integ, "Reconciled");
@@ -454,7 +458,9 @@ describe("KontigoRampIntegrator", function () {
       const id = await orderIdOf(await buyFor(P(50)), "BuyPlaced");
       const slot = BigInt(await time.latest()) / 86400n;
       await diamond.connect(merchant).simulateOrderAccepted(id);
-      await diamond.connect(stranger).simulateOrderCancelled(id);
+      await expect(diamond.connect(stranger).simulateOrderCancelled(id))
+        .to.emit(integ, "BuyCancelled")
+        .withArgs(id, user.address);
       expect(await integ.spentOf(user.address, slot)).to.equal(U(50));
       expect(await integ.globalSpentOf(slot)).to.equal(U(50));
     });
@@ -497,6 +503,7 @@ describe("KontigoRampIntegrator", function () {
     ];
     const EVENTS = [
       "event BuyPlaced(uint256 indexed orderId, address indexed user, uint256 usdcAmount, uint256 circleId)",
+      "event BuyCancelled(uint256 indexed orderId, address indexed user)",
       "event Reconciled(uint256 indexed orderId, uint8 status)",
       "event LateCallback(uint256 indexed orderId, bool completed)",
       "event BuyCompletionObserved(uint256 indexed orderId, address indexed user, uint64 day, uint256 amount, bool recovered)",
@@ -1024,7 +1031,8 @@ describe("KontigoRampIntegrator", function () {
         for (const oldId of [id, 9999n]) {
           await expect(integ.connect(callback).onOrderCancel(oldId))
             .to.emit(integ, "LateCallback")
-            .withArgs(oldId, false);
+            .withArgs(oldId, false)
+            .and.not.to.emit(integ, "BuyCancelled");
         }
       } finally {
         await ethers.provider.send("hardhat_stopImpersonatingAccount", [diamondAddr]);
@@ -1196,6 +1204,29 @@ describe("KontigoRampIntegrator", function () {
       await factory.createAccount(user.address, 0n);
       await expect(relay(account, stranger)).to.be.revertedWithCustomError(integ, "BadIntent");
       await relay(account, user);
+    });
+
+    it("accepts the wallet's own key whatever its EIP-7702 delegate answers, and no other key", async function () {
+      const wallet = ethers.Wallet.createRandom();
+      // The code a delegated wallet runs. This one does not implement isValidSignature.
+      const delegate = await ethers.provider.getCode(await usdc.getAddress());
+      await ethers.provider.send("hardhat_setCode", [wallet.address, delegate]);
+      await expect(relay(wallet.address, stranger)).to.be.revertedWithCustomError(
+        integ,
+        "BadIntent"
+      );
+      await relay(wallet.address, wallet);
+    });
+
+    it("refuses a payment notice from another key for a wallet with code", async function () {
+      const wallet = ethers.Wallet.createRandom();
+      const delegate = await ethers.provider.getCode(await usdc.getAddress());
+      await ethers.provider.send("hardhat_setCode", [wallet.address, delegate]);
+      await expect(relay(wallet.address, wallet, stranger)).to.be.revertedWithCustomError(
+        integ,
+        "BadIntent"
+      );
+      expect(await integ.inFlightBuys(wallet.address)).to.equal(1n);
     });
   });
 

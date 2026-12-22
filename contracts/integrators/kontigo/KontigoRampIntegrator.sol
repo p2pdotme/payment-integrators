@@ -10,6 +10,7 @@ import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.s
 import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
 import { Ownable, Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { EIP712 } from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
@@ -151,6 +152,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         uint256 transferLogIndex
     );
     event CancelRequested(uint256 indexed orderId, address indexed by);
+    /// @notice The order was recorded as cancelled and its slot released, by callback or reconcile.
+    event BuyCancelled(uint256 indexed orderId, address indexed user);
     event Reconciled(uint256 indexed orderId, uint8 status);
     event LateCallback(uint256 indexed orderId, bool completed);
     event DisputeForwarded(uint256 indexed orderId, address indexed by, bytes4 selector);
@@ -332,8 +335,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         bytes32 digest = _hashTypedDataV4(
             keccak256(abi.encode(MARK_PAID_TYPEHASH, orderId, deadline))
         );
-        if (!SignatureChecker.isValidSignatureNow(order.user, digest, signature))
-            revert BadIntent();
+        if (!_isSignedBy(order.user, digest, signature)) revert BadIntent();
         _markPaid(orderId, order);
     }
 
@@ -434,6 +436,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         // There is no confirmed finality deadline for B4. The order already consumes its
         // placement-day budget. Never give that budget to another order on cancellation.
         _buys[orderId].cancelled = true;
+        emit BuyCancelled(orderId, order.user);
     }
 
     function _close(uint256 orderId, Buy memory order) internal {
@@ -751,13 +754,25 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         if (nonceUsed[s.user][s.nonce]) revert IntentUsed();
         nonceUsed[s.user][s.nonce] = true;
         bytes32 digest = intentDigest(s.user, KIND_BUY, p, s.nonce, s.deadline);
-        // Accepts EOAs and ERC-1271 smart accounts.
-        if (!SignatureChecker.isValidSignatureNow(s.user, digest, s.sig)) revert BadIntent();
+        if (!_isSignedBy(s.user, digest, s.sig)) revert BadIntent();
         // After the signature, so a fiat the user did not sign is always BadIntent. The
         // Diamond reads a limit of 0 as "no limit": the order would be placed at whatever
         // the live price gives, and every Kontigo order carries the exact amount quoted.
         if (p.fiatAmountLimit == 0) revert ZeroFiatAmount();
         if (p.currency == "VEN" && p.fiatAmountLimit % 10_000 != 0) revert FractionalCent();
+    }
+
+    /// @dev Accepts the wallet's own key first, then ERC-1271. A wallet with an EIP-7702
+    ///      delegation has code, and SignatureChecker alone would ask only that code, so a
+    ///      delegate without ERC-1271 would block a key that still controls the wallet.
+    function _isSignedBy(
+        address wallet,
+        bytes32 digest,
+        bytes calldata signature
+    ) internal view returns (bool) {
+        (address signer, ECDSA.RecoverError err, ) = ECDSA.tryRecoverCalldata(digest, signature);
+        if (err == ECDSA.RecoverError.NoError && signer == wallet) return true;
+        return SignatureChecker.isValidERC1271SignatureNow(wallet, digest, signature);
     }
 
     /// @dev Word 1 of getIntegratorConfig is usdcThroughIntegrator. Read raw, so a struct

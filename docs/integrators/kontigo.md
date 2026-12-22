@@ -25,6 +25,9 @@ are pending.
    `1`, kind `1`, with a single-use nonce and a deadline. The existing client sets
    the reserved `payoutCommit` field to zero. Kontigo performs its own KYC
    and fraud checks.
+   For both signatures below, the contract accepts the wallet's own key first and
+   then ERC-1271. A wallet with an EIP-7702 delegation can therefore keep signing
+   with its key, even if its delegate does not implement ERC-1271.
    Check VEN availability, circle status and per-order capacity for
    `userProxy(wallet)` before calling `placeBuyFor`. Route the pilot to VEN
    circle 7 with Pago Móvil configuration 49. Circle 14 is paused. Check
@@ -70,6 +73,8 @@ against the day of placement, indexed by `floor(block.timestamp / 86400)`.
   counted for the original UTC day, even when the user never reported payment.
   Until VEN can guarantee cancellation is final, the user may exhaust a daily
   allowance through expired attempts. This includes automatic retries.
+- `BuyCancelled` reports each recorded cancellation once, whether it came from the
+  callback or from `reconcile`. It does not mean the order is final.
 - After cancellation, `recs` returns zeroes. Track the original order ID in the
   backend. A later completion validates the original proxy, recipient and amount
   without charging the limit again or clearing a newer deposit. The limits
