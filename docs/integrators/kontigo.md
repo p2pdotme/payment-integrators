@@ -168,16 +168,16 @@ has no payout for an order with both an incorrect amount and a misrouted transfe
 - After internal authorization, deploy and verify the source on Base mainnet.
   Run reproducible tests against that deployed address on a local Base fork.
   Cover placement, payment, completion, cancellation, disputes, appeals,
-  recovery and callbacks. Attach the logs to the pull request. The reference
-  workflow is `scripts/local/fork-showdown-disputes.ts`. Start the limited
+  recovery and callbacks with `scripts/local/fork-kontigo.ts`, passing the
+  deployed address as `INTEGRATOR`. Attach the logs to the pull request. Without
+  that variable the script only rehearses this build. Start the limited
   internal pilot at about 5 USDC only after review, registration and readback.
 - Base Sepolia is optional and outside the agreed pilot path. If using the
   optional test network, supply the addresses and the independently confirmed
   `P2PME_SEPOLIA_DEPLOYMENT` value as `diamond,token,reputationManager`.
-  The script compares the three addresses and reads `getReputationManager()`.
-  It cannot discover the settlement token from the Diamond. A zero
-  ReputationManager disables the blacklist check and is reserved for a
-  test network where the getter returns zero.
+  The script compares the three addresses. It cannot discover the settlement
+  token from the Diamond. A zero ReputationManager disables the blacklist check
+  and is reserved for a test network where the getter returns zero.
 
 | Dependency        | Base mainnet (8453)                          | Base Sepolia (84532) |
 | ----------------- | -------------------------------------------- | -------------------- |
@@ -188,9 +188,10 @@ has no payout for an order with both an incorrect amount and a misrouted transfe
 See [the deployment script](../../scripts/deploy-kontigo.ts) for parameters.
 The requested network must match the RPC chain ID in every mode. Set
 `PER_TX_CAP_USDC`, `PER_USER_DAY_CAP_USDC` and `GLOBAL_DAY_CAP_USDC`
-explicitly. The initial deployment and verification require `CIRCLE_IDS=7`,
-VEN, channel 49 and a maximum of 5 USDC per order and per wallet per UTC
-day. The global daily cap must be agreed separately. The immutable ceilings
+explicitly. On every network the script stops if `REPUTATION_MANAGER` is not the
+one the Diamond uses, because the contract stores it permanently. The initial
+deployment and verification require `CIRCLE_IDS=7`, VEN, channel 49 and a
+maximum of 5 USDC per order and per wallet per UTC day. The global daily cap must be agreed separately. The immutable ceilings
 are separate from these operating caps. The script refuses a per-order cap at or
 below the Diamond's live small-order threshold, or a Diamond that does not report
 one. A cancelled 5 USDC test can use the entire daily allowance of a pilot wallet.
