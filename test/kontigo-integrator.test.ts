@@ -1197,7 +1197,7 @@ describe("KontigoRampIntegrator", function () {
     }
 
     it("accepts an ERC-1271 account's signatures and refuses another key's", async function () {
-      const factory = await (
+      const factory: any = await (
         await ethers.getContractFactory("Account1271Factory")
       ).deploy(stranger.address);
       const account = await factory["getAddress(address,uint256)"](user.address, 0n);
