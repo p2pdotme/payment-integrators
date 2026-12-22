@@ -116,6 +116,12 @@ async function increaseTimeTo(timestamp: bigint) {
 }
 const now = async () => BigInt((await ethers.provider.getBlock("latest"))!.timestamp);
 
+/** Volume is counted per UTC day, so a scenario must not cross midnight. */
+async function avoidMidnight() {
+  const nextDay = ((await now()) / 86400n + 1n) * 86400n;
+  if (nextDay - (await now()) < 3600n) await increaseTimeTo(nextDay);
+}
+
 /** Diamond storage slots a view reads, so a scenario can change one value on the fork. */
 async function slotsRead(data: string): Promise<string[]> {
   const from = "0x000000000000000000000000000000000000dEaD";
@@ -182,6 +188,8 @@ type Placed = {
   amount: bigint;
   fiat: bigint;
   day: bigint;
+  /** The contract's volume that day without this order: a live deployment may have some. */
+  otherVolume: bigint;
   assigned: string[];
   merchant?: any;
 };
@@ -274,7 +282,9 @@ async function place(user: any, amount = AMOUNT): Promise<Placed> {
     .filter((l: any) => l.name === "MerchantAssignedNewOrder")
     .map((l: any) => l.args.merchant);
   const day = (await now()) / 86400n;
-  return { id, user, proxy: await integ.userProxy(user.address), amount, fiat, day, assigned };
+  const otherVolume = (await integ.globalSpentOf(day)) - amount;
+  const proxy = await integ.userProxy(user.address);
+  return { id, user, proxy, amount, fiat, day, otherVolume, assigned };
 }
 
 const status = async (o: Placed) => STATUS[Number((await diamond.getOrdersById(o.id)).status)];
@@ -345,12 +355,12 @@ async function adminFor(call: (signer: any) => Promise<unknown>) {
   throw new Error(`none of ${candidates.size} admins can make this call: ${[...refusals]}`);
 }
 
-/** Open orders and daily volume of the wallet, and daily volume of the contract. */
+/** Open orders and daily volume of the wallet, and what was added to the contract's volume. */
 async function usage(o: Placed) {
   return [
     await integ.inFlightBuys(o.user.address),
     await integ.spentOf(o.user.address, o.day),
-    await integ.globalSpentOf(o.day),
+    (await integ.globalSpentOf(o.day)) - o.otherVolume,
   ].join("/");
 }
 
@@ -420,6 +430,17 @@ const scenarios: Record<string, () => Promise<void>> = {
     );
   },
 
+  async "delegated-wallet"() {
+    // An EIP-7702 delegation to a contract without ERC-1271. The wallet still has its own key.
+    const user = await wallet("a");
+    await rpc("hardhat_setCode", [user.address, ethers.concat(["0xef0100", USDC])]);
+    const o = await place(user);
+    await accept(o);
+    await markPaid(o);
+    check((await status(o)) === "PAID", "its own key placed the order and reported the payment");
+    checkDelivery(await complete(o), o, user.address, "delegated wallet");
+  },
+
   async "threshold-raised-while-open"() {
     const o = await place(await wallet("a"));
     await setThreshold(U("10"));
@@ -444,8 +465,8 @@ const scenarios: Record<string, () => Promise<void>> = {
     check(!!emitted(rc, "CancelRequested"), "the operator cancelled before payment");
     check((await status(first)) === "CANCELLED", "the Diamond reports CANCELLED");
     check(
-      (await usage(first)) === `0/${AMOUNT}/${AMOUNT}`,
-      "onOrderCancel freed the slot and kept the volume"
+      !!emitted(rc, "BuyCancelled") && (await usage(first)) === `0/${AMOUNT}/${AMOUNT}`,
+      "onOrderCancel freed the slot, kept the volume and emitted BuyCancelled"
     );
     const second = await place(user);
     await expire(second);
@@ -694,13 +715,14 @@ async function main() {
   await requireLocalFork();
   await setup();
   const only = (process.env.SCENARIO ?? "").split(",").filter(Boolean);
-  const unknown = only.filter((n) => !(n in scenarios));
+  const unknown = only.filter((n) => !Object.keys(scenarios).includes(n));
   if (unknown.length) throw new Error(`unknown SCENARIO ${unknown}: ${Object.keys(scenarios)}`);
   for (const [name, run] of Object.entries(scenarios)) {
     if (only.length && !only.includes(name)) continue;
     console.log(`\n${name}`);
     const snapshot = await rpc("evm_snapshot");
     try {
+      await avoidMidnight();
       await run();
     } catch (e: any) {
       check(false, `stopped: ${(await errorOf(() => Promise.reject(e))) ?? e}`);
