@@ -225,13 +225,9 @@ export async function checkOwnerSafe(want: DeployExpectation, chainId: number): 
   }
 }
 
-/** The deployed Diamond has no canonical token getter. Use an independently
- *  confirmed Sepolia tuple and check the available reputation getter. */
-async function checkPilot(
-  want: DeployExpectation,
-  chainId: number,
-  blockTag?: number
-): Promise<void> {
+/** The deployed Diamond has no canonical token getter, so Sepolia needs an independently
+ *  confirmed tuple. */
+async function checkPilot(want: DeployExpectation, chainId: number): Promise<void> {
   if (want.circles.length !== 1 || want.circles[0] !== 7n)
     throw new Error("The VEN pilot requires only circle 7");
   if (want.buys !== 1) throw new Error("The pilot requires one open BUY per wallet");
@@ -253,13 +249,24 @@ async function checkPilot(
     throw new Error(
       "Sepolia settings must match P2PME_SEPOLIA_DEPLOYMENT (Diamond,token,ReputationManager)"
     );
+}
+
+/** The integrator stores the ReputationManager for good, so it must be the one the Diamond
+ *  uses now, on every network. */
+async function checkReputationManager(
+  want: Pick<DeployExpectation, "diamond" | "reputationManager">,
+  blockTag?: number
+): Promise<void> {
   const diamond = new ethers.Contract(
     want.diamond,
     ["function getReputationManager() view returns (address)"],
     ethers.provider
   );
-  if ((await diamond.getReputationManager({ blockTag })) !== configured[2])
-    throw new Error("Diamond.getReputationManager() differs from REPUTATION_MANAGER");
+  const live: string = await diamond.getReputationManager({ blockTag });
+  if (live !== ethers.getAddress(want.reputationManager))
+    throw new Error(
+      `Diamond.getReputationManager() is ${live}, not REPUTATION_MANAGER ${want.reputationManager}`
+    );
 }
 
 /** Base mainnet values the env must not be able to change. */
@@ -290,6 +297,7 @@ export async function preflight(want: DeployExpectation, chainId: number): Promi
     throw new Error(`No code at DIAMOND_ADDRESS ${want.diamond}`);
   }
   await readConfig(want.diamond, ethers.ZeroAddress);
+  await checkReputationManager(want);
   await checkSmallOrderThreshold(want);
   if ((await ethers.provider.getCode(want.usdc)) === "0x") {
     throw new Error(`No code at USDC_ADDRESS ${want.usdc}`);
@@ -502,7 +510,8 @@ export async function checkDeployed(
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   const failures: string[] = mainnetRules(opts.chainId, want);
   try {
-    await checkPilot(want, opts.chainId, head);
+    await checkPilot(want, opts.chainId);
+    await checkReputationManager(want, head);
     await checkSmallOrderThreshold(want, head);
   } catch (error) {
     failures.push(String(error));

@@ -29,7 +29,8 @@ import {
  * The dry run and the deploy both refuse, before any transaction: an unknown
  * DRY_RUN value, a zero OWNER_SAFE, a zero operator, a circle id that is not a
  * decimal in [1, 2^256 - 1] or is repeated, a Diamond with no code or that does not
- * answer getIntegratorConfig or getSmallOrderThreshold, a USDC without code or not 6
+ * answer getIntegratorConfig or getSmallOrderThreshold, a ReputationManager other than
+ * the one the Diamond uses, a USDC without code or not 6
  * decimals, a cap above its ceiling, a per-order cap that is not above the live small-order
  * threshold, and, on Base mainnet, a USDC other
  * than the canonical one or a zero ReputationManager. Recheck the Safe policy
@@ -251,8 +252,12 @@ async function main() {
   console.log("\nDeploying KontigoRampIntegrator...");
   const Factory = await ethers.getContractFactory("KontigoRampIntegrator");
   const integrator = await Factory.deploy(...ctorArgs);
-  const deployReceipt = await integrator.deploymentTransaction()?.wait(3);
   const address = await integrator.getAddress();
+  // Before anything else can fail: running DEPLOY=1 again would create a second contract.
+  console.log(`Integrator:               ${address}`);
+  console.log(`Deploy transaction:       ${integrator.deploymentTransaction()?.hash}`);
+  console.log("If a later step fails, check this address before deploying again.");
+  const deployReceipt = await integrator.deploymentTransaction()?.wait(3);
   const code = await ethers.provider.getCode(address);
   if (code === "0x") throw new Error(`No code at ${address}`);
 

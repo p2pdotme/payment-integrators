@@ -180,6 +180,14 @@ describe("KontigoRampIntegrator deploy checks", function () {
       await expect(preflight(test, 84532)).to.be.rejectedWith(/getReputationManager/);
     });
 
+    it("refuses a ReputationManager the Diamond no longer uses, on any network", async () => {
+      await preflight(want, 1337);
+      expect(await failuresOf()).to.equal("");
+      await diamond.setReputationManager(stranger.address);
+      await expect(preflight(want, 1337)).to.be.rejectedWith(/getReputationManager/);
+      expect(await failuresOf()).to.match(/getReputationManager/);
+    });
+
     it("rejects values above the operating limit or immutable ceiling before deployment", () => {
       expect(() => pilotCap("PER_TX_CAP_USDC", "250.000001", U(2000))).to.throw(/pilot limit/);
       expect(() => pilotCap("PER_USER_DAY_CAP_USDC", "500.01", U(5000))).to.throw(/pilot limit/);
