@@ -53,6 +53,7 @@ const DIAMOND_ABI = [
   "function getAdditionalOrderDetails(uint256) view returns (tuple(uint64 fixedFeePaid,uint64 tipsPaid,uint128 acceptedTimestamp,uint128 paidTimestamp,uint128 reserved2,uint256 actualUsdtAmount,uint256 actualFiatAmount))",
   "function getPriceConfig(bytes32) view returns (tuple(uint256 buyPrice,uint256 sellPrice,int256 buyPriceOffset,uint256 baseSpread))",
   "function getSmallOrderThreshold(bytes32) view returns (uint256)",
+  "function getReputationManager() view returns (address)",
   "function getCircle(uint256) view returns (tuple(uint256 id,address admin,bool autoApprovePaymentChannels,bytes32 currency,uint256 merchantCount,uint256 paymentChannelCount,string name,string communityUrl,string adminCommunityUrl,uint256 staked,uint256 exchangeLiquidity,uint256 exchangeFiat,uint16 disputeCounter,uint8 status))",
   "function getRoleMembers(uint8) view returns (address[])",
   "function getOrderExpiresAt(uint256) view returns (uint256)",
@@ -83,6 +84,7 @@ function check(ok: boolean, label: string) {
 const rpc = (method: string, params: unknown[] = []) => network.provider.send(method, params);
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const diamond = new ethers.Contract(DIAMOND, DIAMOND_ABI, ethers.provider) as any;
+const PROXY_ERRORS = new ethers.Interface(["error CallFailed(bytes)"]);
 const usdc = new ethers.Contract(
   USDC,
   ["function balanceOf(address) view returns (uint256)"],
@@ -101,10 +103,12 @@ async function errorOf(call: () => Promise<unknown>): Promise<string | null> {
     await call();
     return null;
   } catch (e: any) {
-    const data = [e?.data, e?.info?.error?.data, e?.error?.data]
+    let data = [e?.data, e?.info?.error?.data, e?.error?.data]
       .map((d) => (typeof d?.data === "string" ? d.data : d))
       .find((d) => typeof d === "string" && d.startsWith("0x"));
     if (!data) return `unknown revert: ${e?.shortMessage ?? e?.message}`;
+    // A Diamond or integrator error inside a proxy call comes wrapped by the proxy.
+    data = PROXY_ERRORS.parseError(data)?.args[0] ?? data;
     const parsed = integ.interface.parseError(data) ?? diamond.interface.parseError(data);
     return parsed ? `${parsed.name}(${parsed.args.join(",")})` : data;
   }
@@ -122,16 +126,51 @@ async function avoidMidnight() {
   if (nextDay - (await now()) < 3600n) await increaseTimeTo(nextDay);
 }
 
-/** Diamond storage slots a view reads, so a scenario can change one value on the fork. */
-async function slotsRead(data: string): Promise<string[]> {
+/** Storage slots a view reads, so a scenario can change one value on the fork. */
+async function slotsRead(data: string, target = DIAMOND): Promise<string[]> {
   const from = "0x000000000000000000000000000000000000dEaD";
-  const out = await rpc("eth_createAccessList", [{ from, to: DIAMOND, data }, "latest"]);
+  const out = await rpc("eth_createAccessList", [{ from, to: target, data }, "latest"]);
   return (out as any).accessList
-    .filter((a: any) => same(a.address, DIAMOND))
+    .filter((a: any) => same(a.address, target))
     .flatMap((a: any) => a.storageKeys);
 }
-async function writeSlot(slot: string, value: bigint) {
-  await rpc("hardhat_setStorageAt", [DIAMOND, slot, ethers.toBeHex(value, 32)]);
+async function writeSlot(slot: string, value: bigint, target = DIAMOND) {
+  await rpc("hardhat_setStorageAt", [target, slot, ethers.toBeHex(value, 32)]);
+}
+
+/** Replaces one address in the Diamond storage a view reads. */
+async function replaceAddress(data: string, from: string, to: string) {
+  const [old, next] = [from, to].map((a) => a.slice(2).toLowerCase());
+  let found = 0;
+  for (const slot of await slotsRead(data)) {
+    const value = await ethers.provider.getStorage(DIAMOND, slot);
+    if (!value.includes(old)) continue;
+    await writeSlot(slot, BigInt(value.replace(old, next)));
+    found++;
+  }
+  if (found !== 1) throw new Error(`found ${from} in ${found} Diamond slots, expected one`);
+}
+
+/** Flags or clears `who` in P2P.me's live user blacklist. */
+async function setBlacklisted(who: string, flag: boolean) {
+  const target = await diamond.getReputationManager();
+  const manager = new ethers.Contract(
+    target,
+    ["function rmusers(address) view returns (uint256 points,uint256 votes,bool isBlacklisted)"],
+    ethers.provider
+  );
+  const data = manager.interface.encodeFunctionData("rmusers", [who]);
+  const before = await manager.rmusers(who);
+  if (before.isBlacklisted === flag) return;
+  for (const slot of await slotsRead(data, target)) {
+    const old = BigInt(await ethers.provider.getStorage(target, slot));
+    if (old !== (flag ? 0n : 1n)) continue;
+    await writeSlot(slot, flag ? 1n : 0n, target);
+    const r = await manager.rmusers(who).catch(() => null);
+    if (r?.isBlacklisted === flag && r.points === before.points && r.votes === before.votes) return;
+    await writeSlot(slot, old, target);
+  }
+  throw new Error("could not locate the blacklist flag in the ReputationManager's storage");
 }
 
 /** Sets usdcThroughIntegrator on the fork, checking that nothing else in the config moved. */
@@ -318,6 +357,20 @@ async function markPaid(o: Placed) {
   await (await integ.connect(operator).markPaidFor(o.id, deadline, sig)).wait();
 }
 
+async function signDispute(o: Placed, digits: bigint, deadline: bigint) {
+  return o.user.signTypedData(
+    domain(),
+    {
+      RaiseDispute: [
+        { name: "orderId", type: "uint256" },
+        { name: "redactTransId", type: "uint256" },
+        { name: "deadline", type: "uint256" },
+      ],
+    },
+    { orderId: o.id, redactTransId: digits, deadline }
+  );
+}
+
 const complete = async (o: Placed, by = o.merchant) =>
   (await diamond.connect(by).completeOrder(o.id, "", GAS)).wait();
 
@@ -441,6 +494,37 @@ const scenarios: Record<string, () => Promise<void>> = {
     checkDelivery(await complete(o), o, user.address, "delegated wallet");
   },
 
+  async blacklist() {
+    const user = await wallet("a");
+    const { params, signed } = await intent(user, AMOUNT, 903n);
+    const attempt = () =>
+      errorOf(() => integ.connect(operator).placeBuyFor.staticCall(params, signed));
+    const proxy = await integ.userProxy(user.address);
+    for (const [name, who] of [
+      ["wallet", user.address],
+      ["proxy", proxy],
+    ]) {
+      await setBlacklisted(who, true);
+      const error = await attempt();
+      check(error === `Blacklisted(${who})`, `a flagged ${name} is refused: ${error}`);
+      await setBlacklisted(who, false);
+    }
+    check((await attempt()) === null, "with both flags lifted the same order is accepted");
+    const manager = await diamond.getReputationManager();
+    const data = diamond.interface.encodeFunctionData("getReputationManager");
+    for (const [name, other] of [
+      ["an address without code", user.address],
+      ["the zero address", ethers.ZeroAddress],
+    ]) {
+      const snapshot = await rpc("evm_snapshot");
+      await replaceAddress(data, manager, other);
+      check(same(await diamond.getReputationManager(), other), `the Diamond now reports ${name}`);
+      const error = await attempt();
+      check(error === "ConfigUnreadable()", `the integrator follows it and stops: ${error}`);
+      await rpc("evm_revert", [snapshot]);
+    }
+  },
+
   async "threshold-raised-while-open"() {
     const o = await place(await wallet("a"));
     await setThreshold(U("10"));
@@ -469,9 +553,20 @@ const scenarios: Record<string, () => Promise<void>> = {
       "onOrderCancel freed the slot, kept the volume and emitted BuyCancelled"
     );
     const second = await place(user);
+    await accept(second);
+    const refused = await errorOf(() => integ.connect(operator).cancel.staticCall(second.id, GAS));
+    check(
+      refused === "OperatorCannotCancel(1)",
+      `the operator cannot cancel once a merchant accepted: ${refused}`
+    );
+    const open = await rpc("evm_snapshot");
     await expire(second);
     check((await status(second)) === "CANCELLED", "an expired order is closed by anyone");
     check((await integ.inFlightBuys(user.address)) === 0n, "its callback freed the slot");
+    await rpc("evm_revert", [open]);
+    await (await integ.connect(user).cancel(second.id, GAS)).wait();
+    check((await status(second)) === "CANCELLED", "the wallet can cancel after acceptance");
+    check((await integ.inFlightBuys(user.address)) === 0n, "which also freed the slot");
     const third = await intent(user, AMOUNT, 901n);
     const error = await errorOf(() =>
       integ.connect(operator).placeBuyFor.staticCall(third.params, third.signed)
@@ -515,11 +610,33 @@ const scenarios: Record<string, () => Promise<void>> = {
       const error = await errorOf(() => integ.connect(stranger)[name].staticCall(...args));
       check(error === "NotAuthorized()", `a stranger cannot forward ${name}: ${error}`);
     }
+    const alone = await errorOf(() => integ.connect(operator).raiseDispute.staticCall(o.id, 1234n));
+    check(alone === "NotAuthorized()", `the operator cannot raise it by itself: ${alone}`);
+    const deadline = (await now()) + 3600n;
+    const sig = await signDispute(o, 1234n, deadline);
+    const altered = await errorOf(() =>
+      integ.connect(operator).raiseDisputeFor.staticCall(o.id, 4321n, deadline, sig)
+    );
+    check(altered === "BadIntent()", `nor change the digits the wallet signed: ${altered}`);
+    const unraised = await rpc("evm_snapshot");
+    check(
+      !!emitted(
+        await (await integ.connect(user).raiseDispute(o.id, 1234n)).wait(),
+        "DisputeRaised"
+      ),
+      "the wallet can raise it directly"
+    );
+    await rpc("evm_revert", [unraised]);
     const raised = emitted(
-      await (await integ.connect(user).raiseDispute(o.id, 1234n)).wait(),
+      await (await integ.connect(operator).raiseDisputeFor(o.id, 1234n, deadline, sig)).wait(),
       "DisputeRaised"
     );
-    check(!!raised && same(raised.args.by, o.proxy), "raised through the proxy at tier 1");
+    check(
+      !!raised && same(raised.args.by, o.proxy),
+      "raised with the wallet's signature through the proxy at tier 1"
+    );
+    const { disputeInfo } = await diamond.getOrdersById(o.id);
+    check(disputeInfo.redactTransId === 1234n, "the Diamond recorded the signed digits");
     const open = await rpc("evm_snapshot");
 
     const settle = (fault: number) => (s: any) =>
@@ -560,6 +677,40 @@ const scenarios: Record<string, () => Promise<void>> = {
     check((await usage(o)) === `0/${AMOUNT}/${AMOUNT}`, "the slot is free, volume counted once");
     const again = await (await integ.connect(user).reconcile(o.id)).wait();
     check(again.logs.length === 0, "a second reconcile does nothing");
+  },
+
+  async "stuck-wallet"() {
+    // A finished order that reads with another recipient. P2P.me does not expect this to happen.
+    const user = await wallet("a");
+    const o = await place(user);
+    await accept(o);
+    await markPaid(o);
+    const early = await errorOf(() => integ.connect(owner).releaseFinishedOrder.staticCall(o.id));
+    check(early === "OrderNotFinished(2)", `an open order cannot be released: ${early}`);
+    await completeWithoutCallback(o);
+    const data = diamond.interface.encodeFunctionData("getOrdersById", [o.id]);
+    const other = ethers.dataSlice(ethers.id("kontigo-fork:other"), 12);
+    await replaceAddress(data, user.address, other);
+    const stuck = await errorOf(() => integ.reconcile.staticCall(o.id));
+    check(stuck === "ConfigUnreadable()", `reconcile cannot close it: ${stuck}`);
+    const { params, signed } = await intent(user, AMOUNT, 904n);
+    const blocked = await errorOf(() =>
+      integ.connect(operator).placeBuyFor.staticCall(params, signed)
+    );
+    check(blocked === "TooManyOpenOrders()", `the wallet cannot deposit: ${blocked}`);
+    const denied = await errorOf(() =>
+      integ.connect(operator).releaseFinishedOrder.staticCall(o.id)
+    );
+    check(!!denied?.startsWith("OwnableUnauthorizedAccount"), "the operator cannot release it");
+    const rc = await (await integ.connect(owner).releaseFinishedOrder(o.id)).wait();
+    check(!!emitted(rc, "BuySlotReleased") && transfers(rc).length === 0, "the owner can");
+    check((await usage(o)) === `0/${AMOUNT}/${AMOUNT}`, "the slot is free and the volume kept");
+    const next = await place(user);
+    check((await status(next)) === "PLACED", "the wallet can deposit again");
+    await replaceAddress(data, other, user.address);
+    const done = await (await integ.reconcile(o.id)).wait();
+    check(!!emitted(done, "BuyCompletionObserved"), "once it matches again, it reconciles");
+    check((await integ.inFlightBuys(user.address)) === 1n, "and the newer order stays open");
   },
 
   async "route-review"() {

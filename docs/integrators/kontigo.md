@@ -197,8 +197,8 @@ has no payout for an order with both an incorrect amount and a misrouted transfe
   Placements revert when the Diamond reports routing through the integrator.
 - After internal authorization, deploy and verify the source on Base mainnet.
   Run reproducible tests against that deployed address on a local Base fork.
-  Cover placement, payment, completion, cancellation, disputes, appeals,
-  recovery and callbacks with `scripts/local/fork-kontigo.ts`, passing the
+  Cover placement, the blacklist, payment, completion, cancellation, disputes,
+  appeals, recovery, slot release and callbacks with `scripts/local/fork-kontigo.ts`, passing the
   deployed address as `INTEGRATOR`. Attach the logs to the pull request. Without
   that variable the script only rehearses this build. Start the limited
   internal pilot at about 5 USDC only after review, registration and readback.
