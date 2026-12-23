@@ -525,6 +525,48 @@ const scenarios: Record<string, () => Promise<void>> = {
     }
   },
 
+  async roles() {
+    const user = await wallet("a");
+    const key = await impersonate(ethers.dataSlice(ethers.id("kontigo-fork:verifier"), 12));
+    const [asOwner, asOperator, asVerifier] = [owner, operator, key].map((k) => integ.connect(k));
+    const { params, signed } = await intent(user, AMOUNT, 905n);
+    const attempt = () => errorOf(() => asOperator.placeBuyFor.staticCall(params, signed));
+    const verify = (as: any) => errorOf(() => as.setVerified.staticCall([user.address], true));
+
+    await (await asOperator.setVerified([user.address], false)).wait();
+    const withdrawn = await attempt();
+    check(withdrawn === `NotVerified(${user.address})`, `the operator withdrew it: ${withdrawn}`);
+    await (await asOwner.setVerifier(key.address)).wait();
+    if (await integ.pilot()) {
+      const early = await verify(asVerifier);
+      check(early === "NotAuthorized()", `no verifier acts during the pilot: ${early}`);
+      await (await asOwner.finishPilot()).wait();
+    }
+    const denied = await verify(asOperator);
+    check(denied === "NotAuthorized()", `an operator cannot verify after the pilot: ${denied}`);
+    const both = await errorOf(() => asOwner.setOperator.staticCall(key.address, true));
+    check(both === `RoleConflict(${key.address})`, `the verifier cannot be an operator: ${both}`);
+    await (await asVerifier.setVerified([user.address], true)).wait();
+    const o = await place(user);
+    check((await status(o)) === "PLACED", "a wallet the verifier approved can deposit");
+
+    await (await asOperator.setSuspended(user.address, true)).wait();
+    const blocked = await attempt();
+    check(blocked === `Suspended(${user.address})`, `the operator blocked it at once: ${blocked}`);
+    for (const [name, as] of [
+      ["operator", asOperator],
+      ["verifier", asVerifier],
+    ] as const) {
+      const error = await errorOf(() => as.setSuspended.staticCall(user.address, false));
+      check(error === "NotAuthorized()", `the ${name} cannot lift it: ${error}`);
+    }
+    await accept(o);
+    await markPaid(o);
+    checkDelivery(await complete(o), o, user.address, "the open order still completes");
+    await (await asOwner.setSuspended(user.address, false)).wait();
+    check((await attempt()) === null, "the owner lifted it and the wallet can deposit again");
+  },
+
   async "threshold-raised-while-open"() {
     const o = await place(await wallet("a"));
     await setThreshold(U("10"));

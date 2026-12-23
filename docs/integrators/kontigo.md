@@ -207,7 +207,7 @@ user or recipient.
   Placements revert when the Diamond reports routing through the integrator.
 - After internal authorization, deploy and verify the source on Base mainnet.
   Run reproducible tests against that deployed address on a local Base fork.
-  Cover placement, the blacklist, payment, completion, cancellation, disputes,
+  Cover placement, the blacklist, roles, payment, completion, cancellation, disputes,
   appeals, recovery, slot release and callbacks with `scripts/local/fork-kontigo.ts`, passing the
   deployed address as `INTEGRATOR`. Attach the logs to the pull request. Without
   that variable the script only rehearses this build. Start the limited
