@@ -83,6 +83,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     error NotAuthorized();
     error EntryPaused();
     error NotVerified(address user);
+    /// @dev An operator and the verifier can never be the same key.
+    error RoleConflict(address who);
     error Suspended(address user);
     error AlreadyMarkedPaid();
     /// @dev Only the wallet may cancel once a merchant has accepted.
@@ -169,6 +171,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     event CapsSet(uint256 perTx, uint256 perUserDay, uint256 globalDay, uint8 buys);
     event PausedSet(bool buyPaused);
     event OperatorSet(address indexed operator, bool enabled);
+    event VerifierSet(address indexed verifier);
     event VerifiedSet(address indexed user, bool enabled);
     event CircleSet(uint256 indexed circleId, bool enabled);
     // ─── Immutables ──────────────────────────────────────────────────
@@ -194,9 +197,11 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     bytes32 public marketCurrency = "VEN";
     uint256 public paymentChannel = 49;
     mapping(address => bool) public operator;
+    /// @notice The only key besides the owner that may verify wallets, and only after the pilot.
+    address public verifier;
     /// @notice Kontigo's KYC attestation per user wallet (interface v1 view).
     mapping(address => bool) public verified;
-    /// @notice Only the owner may release a wallet suspension. It applies to new placements.
+    /// @notice Wallets blocked from new deposits. Only the owner may lift a suspension.
     mapping(address => bool) public suspended;
     mapping(uint256 => bool) public circleAllowed;
 
@@ -678,8 +683,17 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
 
     /// @notice Enable or disable an operator (Kontigo's backend signer).
     function setOperator(address who, bool enabled) external onlyOwner {
+        if (enabled && who == verifier) revert RoleConflict(who);
         operator[who] = enabled;
         emit OperatorSet(who, enabled);
+    }
+
+    /// @notice Set the key that verifies wallets after the pilot. Zero leaves it to the owner.
+    /// @dev Never an operator, so the key that places orders cannot approve who places them.
+    function setVerifier(address who) external onlyOwner {
+        if (operator[who]) revert RoleConflict(who);
+        verifier = who;
+        emit VerifierSet(who);
     }
 
     /// @notice Allow or disallow a P2P circle.
@@ -702,19 +716,23 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         emit MarketSet(currency, channel);
     }
 
-    /// @notice Only the owner can add wallets during the pilot. Operators may still revoke KYC.
+    /// @notice Verify wallets after Kontigo's KYC, or withdraw their verification.
+    /// @dev Only the owner verifies during the pilot. The verifier may do it afterwards.
+    ///      An operator can only withdraw.
     function setVerified(address[] calldata users, bool enabled) external {
-        if (!operator[msg.sender] && msg.sender != owner()) revert NotAuthorized();
+        bool allowed = msg.sender == owner() ||
+            (msg.sender == verifier && !(pilot && enabled)) ||
+            (operator[msg.sender] && !enabled);
+        if (!allowed) revert NotAuthorized();
         for (uint256 i = 0; i < users.length; i++) {
-            if (pilot && enabled && msg.sender != owner() && !verified[users[i]])
-                revert NotAuthorized();
             verified[users[i]] = enabled;
             emit VerifiedSet(users[i], enabled);
         }
     }
 
-    /// @notice Suspend or reinstate one wallet for new deposits independently of KYC.
-    function setSuspended(address user, bool enabled) external onlyOwner {
+    /// @notice Block a wallet's new deposits independently of KYC. Only the owner may lift it.
+    function setSuspended(address user, bool enabled) external {
+        if (msg.sender != owner() && (!operator[msg.sender] || !enabled)) revert NotAuthorized();
         if (user == address(0)) revert ZeroAddress();
         suspended[user] = enabled;
         emit SuspendedSet(user, enabled);

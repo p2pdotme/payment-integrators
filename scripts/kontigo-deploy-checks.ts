@@ -588,8 +588,12 @@ export async function checkDeployed(
   const pending = await integrator.pendingOwner(at);
   if (pending !== ethers.ZeroAddress) failures.push(`pendingOwner is still ${pending}`);
 
+  const verifier = await integrator.verifier(at);
+  if (verifier !== ethers.ZeroAddress)
+    failures.push(`verifier is ${verifier}: during the pilot only the Safe verifies wallets`);
+
   // Exactly the expected roles, from the deployment block: an extra operator could
-  // attest users and relay orders.
+  // relay orders and block wallets.
   const operators = await enabledAt(integrator, "OperatorSet", fromBlock, head, (a) =>
     integrator.operator(a, at)
   );

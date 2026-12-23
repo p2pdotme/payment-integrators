@@ -51,7 +51,8 @@ import {
  * build with every immutable as expected (Diamond, USDC, ceilings, the EIP-712 domain of this chain and address); the UserProxy
  * implementation is the one the constructor created, with the canonical code; the
  * Safe owns the contract, the caps and the open order limit match,
- * placements are enabled, and the enabled operators
+ * placements are enabled, no verifier is set (only the Safe verifies wallets during the
+ * pilot), and the enabled operators
  * and circles are exactly the configured ones (rebuilt from the OperatorSet /
  * CircleSet logs since the deployment block, from an endpoint on the same chain that
  * has reached the checked block; set LOGS_RPC if your RPC caps eth_getLogs); and the

@@ -358,6 +358,13 @@ describe("KontigoRampIntegrator deploy checks", function () {
       expect((await check()).failures).to.deep.equal([]);
     });
 
+    it("fails on a verifier: during the pilot only the Safe verifies wallets", async function () {
+      await asSafe("setVerifier", stranger.address);
+      expect(await failuresOf()).to.match(/verifier is/);
+      await asSafe("setVerifier", ethers.ZeroAddress);
+      expect(await failuresOf()).to.equal("");
+    });
+
     it("fails when the expected operator or circle is not enabled", async function () {
       const text = await failuresOf({ ...want, operator: stranger.address, circles: [7n, 8n] });
       expect(text).to.match(/operators enabled/);

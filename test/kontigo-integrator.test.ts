@@ -9,6 +9,7 @@ describe("KontigoRampIntegrator", function () {
   let user: SignerWithAddress;
   let merchant: SignerWithAddress;
   let stranger: SignerWithAddress;
+  let verifier: SignerWithAddress;
 
   let usdc: any;
   let diamond: any;
@@ -163,7 +164,7 @@ describe("KontigoRampIntegrator", function () {
     diamond.interface.encodeErrorResult(name, args);
 
   beforeEach(async function () {
-    [owner, operator, user, merchant, stranger] = await ethers.getSigners();
+    [owner, operator, user, merchant, stranger, verifier] = await ethers.getSigners();
     chainId = (await ethers.provider.getNetwork()).chainId;
 
     usdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
@@ -183,7 +184,8 @@ describe("KontigoRampIntegrator", function () {
     await integ.setCaps(U(1000), U(3000), U(100000), 1);
     await integ.setOperator(operator.address, true);
     await integ.setCircle(CIRCLE, true);
-    await integ.connect(operator).setVerified([user.address], true);
+    await integ.setVerifier(verifier.address);
+    await integ.connect(verifier).setVerified([user.address], true);
     await usdc.mint(diamondAddr, U(10000));
 
     proxyOf = await integ.userProxy(user.address);
@@ -569,6 +571,7 @@ describe("KontigoRampIntegrator", function () {
       "function raiseDisputeFor(uint256,uint256,uint256,bytes)",
       "function appealDispute(uint256)",
       "function setVerified(address[],bool)",
+      "function setVerifier(address)",
       "function setPaused(bool)",
       "function resolveDeliveredBuy(uint256,uint256,bytes32,uint256)",
       "function releaseFinishedOrder(uint256)",
@@ -577,6 +580,7 @@ describe("KontigoRampIntegrator", function () {
       "function recs(uint256) view returns (address,uint8,uint64,bool,uint64,uint256,uint256,uint256,bytes32)",
       "function userProxy(address) view returns (address)",
       "function verified(address) view returns (bool)",
+      "function verifier() view returns (address)",
       // Read by the backend to confirm a placement.
       "function nonceUsed(address user, uint256 nonce) view returns (bool)",
     ];
@@ -584,6 +588,7 @@ describe("KontigoRampIntegrator", function () {
       "event BuyPlaced(uint256 indexed orderId, address indexed user, uint256 usdcAmount, uint256 circleId)",
       "event BuyCancelled(uint256 indexed orderId, address indexed user)",
       "event BuySlotReleased(uint256 indexed orderId, address indexed user, uint8 status)",
+      "event VerifierSet(address indexed verifier)",
       "event Reconciled(uint256 indexed orderId, uint8 status)",
       "event LateCallback(uint256 indexed orderId, bool completed)",
       "event BuyCompletionObserved(uint256 indexed orderId, address indexed user, uint64 day, uint256 amount, bool recovered)",
@@ -597,6 +602,7 @@ describe("KontigoRampIntegrator", function () {
       "error AlreadyMarkedPaid()",
       "error OperatorCannotCancel(uint8)",
       "error NotVerified(address)",
+      "error RoleConflict(address)",
       "error Blacklisted(address)",
       "error CircleNotAllowed(uint256)",
       "error OverPerTxCap()",
@@ -832,7 +838,7 @@ describe("KontigoRampIntegrator", function () {
 
     it("over the integration-wide daily cap reverts OverGlobalDailyCap", async function () {
       await integ.setCaps(U(1000), U(3000), U(1200), 1);
-      await integ.connect(operator).setVerified([stranger.address], true);
+      await integ.connect(verifier).setVerified([stranger.address], true);
       await buyFor(P(1000));
       await expect(buyFor(P(201), stranger)).to.be.revertedWithCustomError(
         integ,
@@ -973,10 +979,81 @@ describe("KontigoRampIntegrator", function () {
     });
   });
 
+  describe("who may verify a wallet", function () {
+    const refused = (call: Promise<unknown>, error = "NotAuthorized") =>
+      expect(call).to.be.revertedWithCustomError(integ, error);
+
+    it("never an operator, which can only withdraw a verification", async function () {
+      await refused(integ.connect(operator).setVerified([stranger.address], true));
+      await integ.connect(operator).setVerified([user.address], false);
+      expect(await integ.verified(user.address)).to.equal(false);
+      await refused(integ.connect(operator).setVerified([user.address], true));
+      await expect(buyFor(P(10)))
+        .to.be.revertedWithCustomError(integ, "NotVerified")
+        .withArgs(user.address);
+    });
+
+    it("the owner, or a verifier that can do nothing else", async function () {
+      await integ.setVerified([stranger.address], true);
+      await integ.connect(verifier).setVerified([stranger.address], false);
+      await integ.connect(verifier).setVerified([stranger.address, merchant.address], true);
+      expect(await integ.verified(stranger.address)).to.equal(true);
+      expect(await integ.verified(merchant.address)).to.equal(true);
+
+      const id = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      const as = integ.connect(verifier);
+      await refused(as.placeBuyFor(P(10), await intentFor(1, P(10), stranger)));
+      await refused(as.markPaidFor(id, 0n, "0x"));
+      await refused(as.cancel(id));
+      await refused(as.raiseDisputeFor(id, 1n, 0n, "0x"));
+      await refused(as.appealDispute(id));
+      await refused(as.setPaused(true));
+      for (const call of [
+        as.setVerifier(verifier.address),
+        as.setOperator(verifier.address, true),
+        as.setCaps(1, 1, 1, 1),
+        as.releaseFinishedOrder(id),
+      ]) {
+        await refused(call, "OwnableUnauthorizedAccount");
+      }
+    });
+
+    it("the owner alone sets, replaces or removes the verifier", async function () {
+      for (const other of [operator, verifier, stranger]) {
+        await refused(
+          integ.connect(other).setVerifier(other.address),
+          "OwnableUnauthorizedAccount"
+        );
+      }
+      await expect(integ.setVerifier(stranger.address))
+        .to.emit(integ, "VerifierSet")
+        .withArgs(stranger.address);
+      await refused(integ.connect(verifier).setVerified([merchant.address], true));
+      await integ.connect(stranger).setVerified([merchant.address], true);
+      await integ.setVerifier(ethers.ZeroAddress);
+      await refused(integ.connect(stranger).setVerified([merchant.address], false));
+      await integ.setVerified([merchant.address], false);
+    });
+
+    it("the same key is never both operator and verifier", async function () {
+      await expect(integ.setVerifier(operator.address))
+        .to.be.revertedWithCustomError(integ, "RoleConflict")
+        .withArgs(operator.address);
+      await expect(integ.setOperator(verifier.address, true))
+        .to.be.revertedWithCustomError(integ, "RoleConflict")
+        .withArgs(verifier.address);
+      await integ.setOperator(verifier.address, false);
+      await integ.setOperator(operator.address, false);
+      await integ.setVerifier(operator.address);
+      await integ.setOperator(verifier.address, true);
+      expect(await integ.verifier()).to.equal(operator.address);
+    });
+  });
+
   describe("an open order's record is never overwritten", function () {
     it("a BUY that comes back with the id of another user's open BUY reverts OrderIdInUse and that order keeps its record", async function () {
       const b = await orderIdOf(await buyFor(P(100)), "BuyPlaced");
-      await integ.connect(operator).setVerified([stranger.address], true);
+      await integ.connect(verifier).setVerified([stranger.address], true);
       await diamond.setForceOrderId(b);
       await expect(buyFor(P(40), stranger))
         .to.be.revertedWithCustomError(integ, "OrderIdInUse")
@@ -1246,14 +1323,23 @@ describe("KontigoRampIntegrator", function () {
         integ.connect(operator).markPaidFor(id, deadline, sig)
       ).to.be.revertedWithCustomError(integ, "UnknownOrder");
     });
-    it("the operator cannot undo a Safe suspension by re-verifying a wallet", async function () {
+    it("an operator suspends a wallet at once, and only the owner can lift it", async function () {
       const { id } = await accept();
-      await integ.setSuspended(user.address, true);
-      await integ.setVerified([user.address], false);
-      await integ.connect(operator).setVerified([user.address], true);
-      await expect(
-        integ.connect(operator).setSuspended(user.address, false)
-      ).to.be.revertedWithCustomError(integ, "OwnableUnauthorizedAccount");
+      for (const other of [verifier, user, stranger]) {
+        await expect(
+          integ.connect(other).setSuspended(user.address, true)
+        ).to.be.revertedWithCustomError(integ, "NotAuthorized");
+      }
+      await expect(integ.connect(operator).setSuspended(user.address, true))
+        .to.emit(integ, "SuspendedSet")
+        .withArgs(user.address, true);
+      await integ.connect(operator).setVerified([user.address], false);
+      await integ.connect(verifier).setVerified([user.address], true);
+      for (const other of [operator, verifier]) {
+        await expect(
+          integ.connect(other).setSuspended(user.address, false)
+        ).to.be.revertedWithCustomError(integ, "NotAuthorized");
+      }
       await integ.connect(user).markPaid(id);
       await diamond.simulateOrderComplete(id);
       expect(await bal(user.address)).to.equal(U(250));
@@ -1290,7 +1376,7 @@ describe("KontigoRampIntegrator", function () {
   describe("wallets with code", function () {
     /** Places and marks paid through the operator, with `signer` signing for `wallet`. */
     async function relay(wallet: string, signer: any, paidSigner = signer) {
-      await integ.connect(operator).setVerified([wallet], true);
+      await integ.connect(verifier).setVerified([wallet], true);
       const p = P(250);
       const deadline = BigInt(await time.latest()) + 3600n;
       const nonce = nextNonce++;
@@ -1354,16 +1440,21 @@ describe("KontigoRampIntegrator", function () {
       await pilot.setOperator(operator.address, true);
       await pilot.setCircle(CIRCLE, true);
       await pilot.setCaps(U(5), U(5), U(100), 1);
+      await pilot.setVerifier(verifier.address);
       await pilot.setVerified([user.address], true);
     });
 
     it("restricts enrollment to the owner and leaves caps unchanged on exit", async () => {
       expect(await pilot.pilot()).to.equal(true);
-      await expect(
-        pilot.connect(operator).setVerified([stranger.address], true)
-      ).to.be.revertedWithCustomError(pilot, "NotAuthorized");
-      await pilot.connect(operator).setVerified([user.address], true);
+      for (const other of [operator, verifier]) {
+        await expect(
+          pilot.connect(other).setVerified([stranger.address], true)
+        ).to.be.revertedWithCustomError(pilot, "NotAuthorized");
+      }
       await pilot.connect(operator).setVerified([user.address], false);
+      await expect(
+        pilot.connect(verifier).setVerified([user.address], true)
+      ).to.be.revertedWithCustomError(pilot, "NotAuthorized");
       await expect(buyFor(P(5), user, pilot)).to.be.revertedWithCustomError(pilot, "NotVerified");
       await expect(pilot.connect(operator).finishPilot()).to.be.revertedWithCustomError(
         pilot,
@@ -1372,7 +1463,7 @@ describe("KontigoRampIntegrator", function () {
       await expect(pilot.finishPilot()).to.emit(pilot, "PilotFinished");
       expect(await pilot.perTxCapUsdc()).to.equal(U(5));
       expect(await pilot.perUserDayCapUsdc()).to.equal(U(5));
-      await pilot.connect(operator).setVerified([stranger.address], true);
+      await pilot.connect(verifier).setVerified([stranger.address], true);
     });
 
     it("enforces the 5 USDC pilot limits independently of larger immutable ceilings", async () => {
@@ -1788,7 +1879,7 @@ describe("KontigoRampIntegrator", function () {
       await refused(2);
       expect(await integ.inFlightBuys(user.address)).to.equal(1n);
       await diamond.connect(merchant).simulateOrderComplete(id);
-      await integ.connect(operator).setVerified([stranger.address], true);
+      await integ.connect(verifier).setVerified([stranger.address], true);
       id = await orderIdOf(await buyFor(P(5), stranger), "BuyPlaced");
       await refused(0);
     });

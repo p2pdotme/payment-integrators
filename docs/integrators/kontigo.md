@@ -182,14 +182,19 @@ has no payout for an order with both an incorrect amount and a misrouted transfe
 
 ## Operations
 
-- The owner manages operators, allowed circles and limits. Ownership transfers
-  require acceptance and cannot be renounced. Start with `pilot=true`. Only
-  the owner can add verified wallets during the pilot. After Safe handoff,
-  approve internal wallets individually with `setVerified` after KYC.
-  The operator can revoke verification. Only the owner can call
-  `setSuspended(wallet, enabled)`.
-  Suspension blocks new orders regardless of later attestations. Existing
-  orders can progress.
+- The owner manages operators, the verifier, allowed circles and limits. Ownership
+  transfers require acceptance and cannot be renounced. Start with `pilot=true`.
+- An operator can never verify a wallet. Only the owner calls
+  `setVerified([wallet], true)` during the pilot. After Safe handoff, approve
+  internal wallets individually after KYC. After the pilot, the owner may give that
+  right to one separate key with `setVerifier(address)`. That key can only verify
+  wallets or withdraw their verification, and only the owner sets, replaces or
+  removes it. The contract refuses the same address as operator and verifier with
+  `RoleConflict(address)`. With no verifier set, only the owner verifies.
+- An operator can block a wallet at once: `setVerified([wallet], false)` withdraws its
+  verification, and `setSuspended(wallet, true)` blocks new orders whatever later
+  verifications say. Only the owner can lift a suspension. Orders already open can
+  progress. A user with more than one wallet needs one call for each.
 - An operator or the owner can pause new deposits with `setPaused(true)`.
   Only the owner can resume. Existing orders can still progress.
 - Request registration of the unmodified `UserProxy` implementation deployed by
@@ -227,8 +232,9 @@ one. A cancelled 5 USDC test can use the entire daily allowance of a pilot walle
 Tests of 2.50 USDC leave room for one retry while they stay above the threshold.
 
 After internal approval to open access, the Safe can call `finishPilot()`
-once to allow new operator attestations. Leaving pilot mode is permanent,
-does not increase limits and makes the pilot verification script fail.
+once, which lets the verifier verify wallets if one is set. Leaving pilot mode is
+permanent, does not increase limits and makes the pilot verification script fail.
+The script also fails if a verifier is set during the pilot.
 The Safe can separately raise operating caps within the immutable ceilings.
 The intended product limits are 250 USDC per order and 500 USDC per wallet
 per UTC day. For a later market, the Safe can change the currency and channel
