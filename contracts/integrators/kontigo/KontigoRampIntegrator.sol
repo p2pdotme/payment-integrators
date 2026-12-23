@@ -65,7 +65,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         address user;
         uint64 day;
         bool paid;
-        bool cancelled;
+        bool released; // slot already free: cancelled, or released by the owner
         uint256 amount;
         bytes32 currency;
         uint256 receivedBefore; // total USDC this contract had received at placement
@@ -102,6 +102,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     error IntentExpired();
     error IntentUsed();
     error UnknownOrder();
+    error OrderNotFinished(uint8 status);
     error CapAboveCeiling();
     error ZeroAddress();
     error OrderIdInUse(uint256 orderId);
@@ -156,6 +157,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     event CancelRequested(uint256 indexed orderId, address indexed by);
     /// @notice The order was recorded as cancelled and its slot released, by callback or reconcile.
     event BuyCancelled(uint256 indexed orderId, address indexed user);
+    /// @notice The owner freed the wallet's slot. No USDC moved and the order's record stays.
+    event BuySlotReleased(uint256 indexed orderId, address indexed user, uint8 status);
     event Reconciled(uint256 indexed orderId, uint8 status);
     event LateCallback(uint256 indexed orderId, bool completed);
     event DisputeForwarded(uint256 indexed orderId, address indexed by, bytes4 selector);
@@ -341,7 +344,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
 
     function _active(uint256 orderId) internal view returns (Buy storage order) {
         order = _buys[orderId];
-        if (order.user == address(0) || order.cancelled) revert UnknownOrder();
+        if (order.user == address(0) || order.released) revert UnknownOrder();
     }
 
     /// @notice Request cancellation before payment. The Diamond decides whether the order can close.
@@ -365,7 +368,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         IOrderFlow.OrderView memory o = IOrderFlow(diamond).getOrdersById(orderId);
         if (o.status == ST_COMPLETED) {
             _complete(orderId, order, o.user, o.amount, o.recipientAddr, true);
-        } else if (o.status == ST_CANCELLED && !order.cancelled) {
+        } else if (o.status == ST_CANCELLED && !order.released) {
             if (o.user != userProxy(order.user)) revert ConfigUnreadable();
             _cancel(orderId, order);
         } else return;
@@ -443,7 +446,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     function onOrderCancel(uint256 orderId) external {
         if (msg.sender != diamond) revert OnlyDiamond();
         Buy memory order = _buys[orderId];
-        if (order.user == address(0) || order.cancelled) {
+        if (order.user == address(0) || order.released) {
             emit LateCallback(orderId, false);
             return;
         }
@@ -454,14 +457,14 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         delete inFlightBuys[order.user];
         // There is no confirmed finality deadline for B4. The order already consumes its
         // placement-day budget. Never give that budget to another order on cancellation.
-        _buys[orderId].cancelled = true;
+        _buys[orderId].released = true;
         emit BuyCancelled(orderId, order.user);
     }
 
     function _close(uint256 orderId, Buy memory order) internal {
         delete _buys[orderId];
-        // A cancelled order has already released its slot. It may have a successor.
-        if (!order.cancelled) delete inFlightBuys[order.user];
+        // An order that already released its slot may have a successor.
+        if (!order.released) delete inFlightBuys[order.user];
     }
 
     function _complete(
@@ -494,7 +497,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
                 return;
             }
         }
-        emit BuyCompletionObserved(orderId, order.user, order.day, amount, order.cancelled);
+        emit BuyCompletionObserved(orderId, order.user, order.day, amount, order.released);
     }
 
     /// @notice Clear a completed BUY only after the owner verifies full delivery to the wallet.
@@ -519,6 +522,19 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
             completionTx,
             transferLogIndex
         );
+    }
+
+    /// @notice Free a wallet's slot when a finished order cannot be closed by any other path,
+    ///         for example if the Diamond reports another user or recipient for it.
+    /// @dev No funds move and no daily limit changes. The record stays, so `reconcile` and the
+    ///      manual review still work if the order can be matched later.
+    function releaseFinishedOrder(uint256 orderId) external onlyOwner nonReentrant {
+        Buy storage order = _active(orderId);
+        uint8 status = IOrderFlow(diamond).getOrdersById(orderId).status;
+        if (status != ST_COMPLETED && status != ST_CANCELLED) revert OrderNotFinished(status);
+        order.released = true;
+        delete inFlightBuys[order.user];
+        emit BuySlotReleased(orderId, order.user, status);
     }
 
     /// @notice Close a route review once, after the owner verifies full delivery to the wallet.
@@ -629,7 +645,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         )
     {
         Buy storage order = _buys[orderId];
-        if (order.user == address(0) || order.cancelled)
+        if (order.user == address(0) || order.released)
             return (address(0), 0, 0, false, 0, 0, 0, 0, bytes32(0));
         return (order.user, KIND_BUY, order.day, order.paid, 0, order.amount, 0, 0, order.currency);
     }

@@ -567,6 +567,7 @@ describe("KontigoRampIntegrator", function () {
       "function setVerified(address[],bool)",
       "function setPaused(bool)",
       "function resolveDeliveredBuy(uint256,uint256,bytes32,uint256)",
+      "function releaseFinishedOrder(uint256)",
     ];
     const VIEWS = [
       "function recs(uint256) view returns (address,uint8,uint64,bool,uint64,uint256,uint256,uint256,bytes32)",
@@ -578,6 +579,7 @@ describe("KontigoRampIntegrator", function () {
     const EVENTS = [
       "event BuyPlaced(uint256 indexed orderId, address indexed user, uint256 usdcAmount, uint256 circleId)",
       "event BuyCancelled(uint256 indexed orderId, address indexed user)",
+      "event BuySlotReleased(uint256 indexed orderId, address indexed user, uint8 status)",
       "event Reconciled(uint256 indexed orderId, uint8 status)",
       "event LateCallback(uint256 indexed orderId, bool completed)",
       "event BuyCompletionObserved(uint256 indexed orderId, address indexed user, uint64 day, uint256 amount, bool recovered)",
@@ -606,6 +608,7 @@ describe("KontigoRampIntegrator", function () {
 
       "error ZeroFiatAmount()",
       "error OrderIdInUse(uint256)",
+      "error OrderNotFinished(uint8)",
       "error RenounceDisabled()",
     ];
 
@@ -1697,6 +1700,119 @@ describe("KontigoRampIntegrator", function () {
         );
       }
       expect(await bal(integAddr)).to.equal(U(10));
+    });
+  });
+
+  describe("a finished order that no other path can close", function () {
+    let id: bigint;
+    let placedDay: bigint;
+
+    beforeEach(async function () {
+      id = await orderIdOf(await buyFor(P(250)), "BuyPlaced");
+      placedDay = await day();
+      await diamond.connect(merchant).simulateOrderAccepted(id);
+    });
+
+    const STUCK: [string, number, () => Promise<unknown>][] = [
+      [
+        "completed for another recipient",
+        3,
+        async () => {
+          await diamond.simulateOrderCompleteNoCallback(id);
+          await diamond.setReportedRecipient(id, stranger.address);
+        },
+      ],
+      [
+        "completed for another user",
+        3,
+        async () => {
+          await diamond.simulateOrderCompleteNoCallback(id);
+          await diamond.setReportedUser(id, stranger.address);
+        },
+      ],
+      [
+        "cancelled for another user",
+        4,
+        async () => {
+          await diamond.simulateOrderCancelledNoCallback(id);
+          await diamond.setReportedUser(id, stranger.address);
+        },
+      ],
+    ];
+    for (const [what, status, finish] of STUCK) {
+      it(`lets the owner free the wallet when it reads as ${what}`, async function () {
+        await finish();
+        await expect(integ.reconcile(id)).to.be.revertedWithCustomError(integ, "ConfigUnreadable");
+        await expect(buyFor(P(5))).to.be.revertedWithCustomError(integ, "TooManyOpenOrders");
+        for (const other of [operator, user, stranger]) {
+          await expect(integ.connect(other).releaseFinishedOrder(id)).to.be.revertedWithCustomError(
+            integ,
+            "OwnableUnauthorizedAccount"
+          );
+        }
+        await usdc.mint(integAddr, U(1));
+        const before = [await bal(user.address), await bal(integAddr)];
+        await expect(integ.releaseFinishedOrder(id))
+          .to.emit(integ, "BuySlotReleased")
+          .withArgs(id, user.address, status);
+        expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+        expect([await bal(user.address), await bal(integAddr)]).to.deep.equal(before);
+        expect(await integ.spentOf(user.address, placedDay)).to.equal(U(250));
+        expect(await integ.globalSpentOf(placedDay)).to.equal(U(250));
+
+        const next = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+        await expect(integ.releaseFinishedOrder(id)).to.be.revertedWithCustomError(
+          integ,
+          "UnknownOrder"
+        );
+        expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+        expect((await integ.recs(next)).user).to.equal(user.address);
+      });
+    }
+
+    it("refuses an unknown order and any order that has not finished", async function () {
+      await expect(integ.releaseFinishedOrder(999n)).to.be.revertedWithCustomError(
+        integ,
+        "UnknownOrder"
+      );
+      const refused = (status: number) =>
+        expect(integ.releaseFinishedOrder(id))
+          .to.be.revertedWithCustomError(integ, "OrderNotFinished")
+          .withArgs(status);
+      await refused(1);
+      await integ.connect(user).markPaid(id);
+      await refused(2);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      await diamond.connect(merchant).simulateOrderComplete(id);
+      await integ.connect(operator).setVerified([stranger.address], true);
+      id = await orderIdOf(await buyFor(P(5), stranger), "BuyPlaced");
+      await refused(0);
+    });
+
+    it("keeps the record, so a corrected order still completes once and leaves a newer one open", async function () {
+      await diamond.simulateOrderCompleteNoCallback(id);
+      await diamond.setReportedRecipient(id, stranger.address);
+      await integ.releaseFinishedOrder(id);
+      const next = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      await diamond.setReportedRecipient(id, user.address);
+      await expect(integ.reconcile(id))
+        .to.emit(integ, "BuyCompletionObserved")
+        .withArgs(id, user.address, placedDay, U(250), true);
+      await expect(integ.reconcile(id)).not.to.emit(integ, "BuyCompletionObserved");
+      expect((await integ.recs(next)).user).to.equal(user.address);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      expect(await integ.spentOf(user.address, placedDay)).to.equal(U(255));
+    });
+
+    it("cannot skip the review of diverted USDC", async function () {
+      await diamond.setUsdcThroughIntegrator(true);
+      const tx = await diamond.completeWithReport(id, U(250), 0n, false);
+      await diamond.setUsdcThroughIntegrator(false);
+      await integ.releaseFinishedOrder(id);
+      await expect(integ.reconcile(id)).to.emit(integ, "BuyRouteReview");
+      await integ.setPaused(true);
+      await integ.recoverMisroutedBuy(id, 0n, tx.hash, 0);
+      expect(await bal(user.address)).to.equal(U(250));
     });
   });
 

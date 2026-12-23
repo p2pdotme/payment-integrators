@@ -69,6 +69,10 @@ contract MockKontigoDiamond is MockDiamond {
         orders[id].amount = amount;
     }
 
+    function setReportedUser(uint256 id, address user) external {
+        orders[id].user = user;
+    }
+
     function setReportedRecipient(uint256 id, address recipient) external {
         orders[id].recipientAddr = recipient;
     }

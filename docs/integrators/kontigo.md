@@ -91,6 +91,9 @@ against the day of placement, indexed by `floor(block.timestamp / 86400)`.
   counted for the original UTC day, even when the user never reported payment.
   Until VEN can guarantee cancellation is final, the user may exhaust a daily
   allowance through expired attempts. This includes automatic retries.
+  Cancelled volume also stays in the global daily cap, so unpaid orders can stop
+  deposits for everyone until the next UTC day. The Safe can raise that cap with
+  `setCaps`, up to the immutable global ceiling. Choose the ceiling with that in mind.
 - `BuyCancelled` reports each recorded cancellation once, whether it came from the
   callback or from `reconcile`. It does not mean the order is final.
 - After cancellation, `recs` returns zeroes. Track the original order ID in the
@@ -103,8 +106,8 @@ against the day of placement, indexed by `floor(block.timestamp / 86400)`.
   and `B2BIntegratorCallbackFailed` by original order ID and integrator.
   Check order status and the actual USDC transfer even when `paidTimestamp`
   is zero. A maximum reopening time has not been specified.
-- `BuyCompletionObserved` reports the original day, amount and whether a
-  cancellation was previously recorded. If the route is unreadable or indirect
+- `BuyCompletionObserved` reports the original day, amount and whether the slot had
+  already been released, normally by a cancellation. If the route is unreadable or indirect
   at completion, the contract pauses new deposits and emits `BuyRouteReview`.
   A later route read cannot prove where an earlier transfer went, so `reconcile`
   also checks whether any USDC reached the integrator after the order was placed.
@@ -157,6 +160,15 @@ reference and rejects its reuse on every path below. It does not validate it.
   that credit and its transfer reference. This emits `BuyAmountReviewed` and closes
   the original record once. It moves no tokens, preserves daily usage and leaves
   any newer order alone.
+
+- **Finished order that nothing else can close.** `reconcile` reverts if the Diamond
+  reports another user, recipient or amount than the ones placed, and the wallet
+  cannot deposit again. P2P.me expects none of them to change. If one does, the Safe
+  can call `releaseFinishedOrder`, only once the Diamond reports the order as
+  completed or cancelled. This emits `BuySlotReleased` and frees the wallet's slot. It
+  moves no tokens and keeps the daily usage and the order's record, so `reconcile` and
+  the paths above still work if the order can be matched later. Verify what the wallet
+  received before treating the deposit as settled.
 
 `reconcile` sends an order to review when USDC reached the integrator after its
 placement and a balance remains, even if that USDC belongs to another order or is
