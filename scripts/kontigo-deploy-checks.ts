@@ -16,7 +16,6 @@ export const BASE_MAINNET = {
   chainId: 8453,
   diamond: "0x4cad6eC90e65baBec9335cAd728DDC610c316368",
   usdc: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-  rm: "0xCF613e08EE1B4c2669DdCf06A7d22c9856f6Aa1D",
 };
 export const BASE_USDC = BASE_MAINNET.usdc;
 /** IntegratorConfig on the deployed Diamond revision: exactly 5 words (checked on Base). */
@@ -28,7 +27,6 @@ const USER_PROXY_ARTIFACT = "contracts/base/UserProxy.sol:UserProxy";
 export interface DeployExpectation {
   diamond: string;
   usdc: string;
-  reputationManager: string;
   ownerSafe: string;
   safeSigners: string[];
   safeThreshold: number;
@@ -242,37 +240,36 @@ async function checkPilot(want: DeployExpectation, chainId: number): Promise<voi
   await checkOwnerSafe(want, chainId);
   if (chainId !== 84532) return;
   const expected = want.confirmedSepolia?.split(",").map((s) => ethers.getAddress(s.trim()));
-  const configured = [want.diamond, want.usdc, want.reputationManager].map((s) =>
-    ethers.getAddress(s)
-  );
+  const configured = [want.diamond, want.usdc].map((s) => ethers.getAddress(s));
   if (expected?.join(",") !== configured.join(","))
-    throw new Error(
-      "Sepolia settings must match P2PME_SEPOLIA_DEPLOYMENT (Diamond,token,ReputationManager)"
-    );
+    throw new Error("Sepolia settings must match P2PME_SEPOLIA_DEPLOYMENT (Diamond,token)");
 }
 
-/** The integrator stores the ReputationManager for good, so it must be the one the Diamond
- *  uses now, on every network. */
-async function checkReputationManager(
-  want: Pick<DeployExpectation, "diamond" | "reputationManager">,
-  blockTag?: number
-): Promise<void> {
-  const diamond = new ethers.Contract(
-    want.diamond,
-    ["function getReputationManager() view returns (address)"],
-    ethers.provider
-  );
-  const live: string = await diamond.getReputationManager({ blockTag });
-  if (live !== ethers.getAddress(want.reputationManager))
-    throw new Error(
-      `Diamond.getReputationManager() is ${live}, not REPUTATION_MANAGER ${want.reputationManager}`
-    );
+/** The integrator refuses every order when it cannot read P2P.me's user blacklist, so a
+ *  deployment needs a Diamond that reports a ReputationManager and one that answers.
+ *  Returns its address. */
+export async function checkBlacklist(diamond: string, blockTag?: number): Promise<string> {
+  const read = (to: string, signature: string) =>
+    new ethers.Contract(to, [`function ${signature}`], ethers.provider);
+  try {
+    const manager: string = await read(
+      diamond,
+      "getReputationManager() view returns (address)"
+    ).getReputationManager({ blockTag });
+    await read(
+      manager,
+      "rmusers(address) view returns (tuple(uint256 points,uint256 votes,bool isBlacklisted))"
+    ).rmusers(diamond, { blockTag });
+    return manager;
+  } catch (error) {
+    throw new Error(`Diamond ${diamond} does not lead to a readable user blacklist: ${error}`);
+  }
 }
 
 /** Base mainnet values the env must not be able to change. */
 function mainnetRules(
   chainId: number,
-  want: Pick<DeployExpectation, "diamond" | "usdc" | "reputationManager">
+  want: Pick<DeployExpectation, "diamond" | "usdc">
 ): string[] {
   if (chainId !== BASE_MAINNET.chainId) return [];
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
@@ -281,10 +278,6 @@ function mainnetRules(
     failures.push(`Diamond ${want.diamond} is not P2P.me's Base Diamond ${BASE_MAINNET.diamond}`);
   if (!same(want.usdc, BASE_MAINNET.usdc))
     failures.push(`USDC ${want.usdc} is not the canonical Base USDC ${BASE_MAINNET.usdc}`);
-  if (!same(want.reputationManager, BASE_MAINNET.rm))
-    failures.push(
-      `ReputationManager ${want.reputationManager} is not P2P.me's Base ReputationManager ${BASE_MAINNET.rm}`
-    );
   return failures;
 }
 
@@ -297,7 +290,7 @@ export async function preflight(want: DeployExpectation, chainId: number): Promi
     throw new Error(`No code at DIAMOND_ADDRESS ${want.diamond}`);
   }
   await readConfig(want.diamond, ethers.ZeroAddress);
-  await checkReputationManager(want);
+  await checkBlacklist(want.diamond);
   await checkSmallOrderThreshold(want);
   if ((await ethers.provider.getCode(want.usdc)) === "0x") {
     throw new Error(`No code at USDC_ADDRESS ${want.usdc}`);
@@ -409,7 +402,6 @@ function integratorImmutables(
   return {
     diamond: word(want.diamond),
     usdc: word(want.usdc),
-    reputationManager: word(want.reputationManager),
     proxyImpl: word(proxyImpl),
     perTxCeiling: word(want.perTxCeiling),
     perUserDayCeiling: word(want.perUserDayCeiling),
@@ -511,7 +503,7 @@ export async function checkDeployed(
   const failures: string[] = mainnetRules(opts.chainId, want);
   try {
     await checkPilot(want, opts.chainId);
-    await checkReputationManager(want, head);
+    await checkBlacklist(want.diamond, head);
     await checkSmallOrderThreshold(want, head);
   } catch (error) {
     failures.push(String(error));
@@ -535,7 +527,6 @@ export async function checkDeployed(
   const creation = await factory.getDeployTransaction(
     want.diamond,
     want.usdc,
-    want.reputationManager,
     tx.from,
     want.perTxCeiling,
     want.perUserDayCeiling,
@@ -579,7 +570,6 @@ export async function checkDeployed(
   };
   await addr("diamond", integrator.diamond(at), want.diamond);
   await addr("usdc", integrator.usdc(at), want.usdc);
-  await addr("reputationManager", integrator.reputationManager(at), want.reputationManager);
   await num("perTxCeiling", integrator.perTxCeiling(at), want.perTxCeiling);
   await num("perUserDayCeiling", integrator.perUserDayCeiling(at), want.perUserDayCeiling);
   await num("globalDayCeiling", integrator.globalDayCeiling(at), want.globalDayCeiling);

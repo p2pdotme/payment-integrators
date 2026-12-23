@@ -36,8 +36,11 @@ are pending.
    amount. If no merchant qualifies, skip placement. Repeat the same check
    for each retry, including circle 7 when it remains eligible.
 3. The wallet's canonical `UserProxy` is the order user. The Diamond must call
-   `validateOrder` during placement. It checks the wallet, amount, currency and
-   the original wallet's blacklist status in ReputationManager. The contract
+   `validateOrder` during placement. It checks the wallet, amount and currency, and
+   P2P.me's user blacklist for both the original wallet and its proxy. The contract
+   asks the Diamond for its ReputationManager at every placement. It reverts with
+   `Blacklisted(address)` if either is flagged, and with `ConfigUnreadable` if there is
+   no ReputationManager or it does not answer. The contract
    fixes `recipientAddr` to the signing wallet.
 4. After the merchant accepts, the user transfers the exact amount through
    their bank. The wallet can call `markPaid(orderId)` directly with gas.
@@ -174,22 +177,21 @@ has no payout for an order with both an incorrect amount and a misrouted transfe
   internal pilot at about 5 USDC only after review, registration and readback.
 - Base Sepolia is optional and outside the agreed pilot path. If using the
   optional test network, supply the addresses and the independently confirmed
-  `P2PME_SEPOLIA_DEPLOYMENT` value as `diamond,token,reputationManager`.
-  The script compares the three addresses. It cannot discover the settlement
-  token from the Diamond. A zero ReputationManager disables the blacklist check
-  and is reserved for a test network where the getter returns zero.
+  `P2PME_SEPOLIA_DEPLOYMENT` value as `diamond,token`.
+  The script compares both addresses. It cannot discover the settlement
+  token from the Diamond. Placement needs a Diamond that answers
+  `getReputationManager()`.
 
-| Dependency        | Base mainnet (8453)                          | Base Sepolia (84532) |
-| ----------------- | -------------------------------------------- | -------------------- |
-| P2P Diamond       | `0x4cad6eC90e65baBec9335cAd728DDC610c316368` | `DIAMOND_ADDRESS`    |
-| USDC              | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | `USDC_ADDRESS`       |
-| ReputationManager | `0xCF613e08EE1B4c2669DdCf06A7d22c9856f6Aa1D` | `REPUTATION_MANAGER` |
+| Dependency  | Base mainnet (8453)                          | Base Sepolia (84532) |
+| ----------- | -------------------------------------------- | -------------------- |
+| P2P Diamond | `0x4cad6eC90e65baBec9335cAd728DDC610c316368` | `DIAMOND_ADDRESS`    |
+| USDC        | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | `USDC_ADDRESS`       |
 
 See [the deployment script](../../scripts/deploy-kontigo.ts) for parameters.
 The requested network must match the RPC chain ID in every mode. Set
 `PER_TX_CAP_USDC`, `PER_USER_DAY_CAP_USDC` and `GLOBAL_DAY_CAP_USDC`
-explicitly. On every network the script stops if `REPUTATION_MANAGER` is not the
-one the Diamond uses, because the contract stores it permanently. The initial
+explicitly. On every network the script stops if the Diamond does not lead to a
+readable user blacklist, because the contract would refuse every order. The initial
 deployment and verification require `CIRCLE_IDS=7`, VEN, channel 49 and a
 maximum of 5 USDC per order and per wallet per UTC day. The global daily cap must be agreed separately. The immutable ceilings
 are separate from these operating caps. The script refuses a per-order cap at or

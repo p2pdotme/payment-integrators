@@ -38,6 +38,7 @@ describe("KontigoRampIntegrator deploy checks", function () {
     await safe.connect(signers[0]).exec(target, data, nonce);
     return safe.connect(signers[1]).exec(target, data, nonce);
   }
+  let rm: any;
   let operator: any;
   let stranger: any;
   let deployTx: string;
@@ -45,9 +46,15 @@ describe("KontigoRampIntegrator deploy checks", function () {
     checkDeployed(await integ.getAddress(), w, { chainId: 1337, deployTx, preWhitelist });
   const failuresOf = async (w: DeployExpectation = want, preWhitelist = false) =>
     (await check(w, preWhitelist)).failures.join("\n");
-  /** Replaces the Diamond's code, so getIntegratorConfig answers what a real one might. */
-  const diamondAnswers = async (code: string) =>
-    network.provider.send("hardhat_setCode", [await diamond.getAddress(), code]);
+  /** Replaces the Diamond's code, so getIntegratorConfig answers what a real one might.
+   *  getReputationManager still answers `rm`: the blacklist has its own test. */
+  const diamondAnswers = async (code: string) => {
+    const selector = ethers.id("getReputationManager()").slice(2, 10);
+    const other = ethers.toBeHex(14 + ethers.dataLength(code), 1).slice(2); // JUMPDEST offset
+    const answerRm = "5b73" + (await rm.getAddress()).slice(2) + "5f5260205ff3";
+    const dispatch = `0x5f3560e01c63${selector}1460${other}57${code.slice(2)}${answerRm}`;
+    await network.provider.send("hardhat_setCode", [await diamond.getAddress(), dispatch]);
+  };
 
   before(function () {
     // Logs must come from the local node in tests, never from a developer's LOGS_RPC.
@@ -63,12 +70,13 @@ describe("KontigoRampIntegrator deploy checks", function () {
     diamond = await (
       await ethers.getContractFactory("MockDiamond")
     ).deploy(await usdc.getAddress());
+    rm = await (await ethers.getContractFactory("MockReputationManager")).deploy();
+    await diamond.setReputationManager(await rm.getAddress());
     integ = await (
       await ethers.getContractFactory("KontigoRampIntegrator")
     ).deploy(
       await diamond.getAddress(),
       await usdc.getAddress(),
-      ethers.ZeroAddress,
       owner.address,
       U(2000),
       U(5000),
@@ -84,7 +92,6 @@ describe("KontigoRampIntegrator deploy checks", function () {
     want = {
       diamond: await diamond.getAddress(),
       usdc: await usdc.getAddress(),
-      reputationManager: ethers.ZeroAddress,
       ownerSafe: await safe.getAddress(),
       safeSigners: owners,
       safeThreshold: 2,
@@ -167,8 +174,8 @@ describe("KontigoRampIntegrator deploy checks", function () {
       expect(await failuresOf(high)).to.match(/pilot/);
     });
 
-    it("checks Sepolia against provider addresses and the Diamond reputation getter", async () => {
-      const confirmed = [want.diamond, want.usdc, want.reputationManager].join(",");
+    it("checks Sepolia against the provider's addresses", async () => {
+      const confirmed = [want.diamond, want.usdc].join(",");
       const test = { ...want, confirmedSepolia: confirmed };
       await expect(preflight(want, 84532)).to.be.rejectedWith(/P2PME_SEPOLIA_DEPLOYMENT/);
       await preflight(test, 84532);
@@ -176,16 +183,21 @@ describe("KontigoRampIntegrator deploy checks", function () {
       await expect(
         preflight({ ...test, usdc: await other.getAddress() }, 84532)
       ).to.be.rejectedWith(/P2PME_SEPOLIA_DEPLOYMENT/);
-      await diamond.setReputationManager(stranger.address);
-      await expect(preflight(test, 84532)).to.be.rejectedWith(/getReputationManager/);
     });
 
-    it("refuses a ReputationManager the Diamond no longer uses, on any network", async () => {
+    it("requires a Diamond that reports a ReputationManager with a readable blacklist", async () => {
       await preflight(want, 1337);
       expect(await failuresOf()).to.equal("");
-      await diamond.setReputationManager(stranger.address);
-      await expect(preflight(want, 1337)).to.be.rejectedWith(/getReputationManager/);
-      expect(await failuresOf()).to.match(/getReputationManager/);
+      const good = await diamond.reputationManager();
+      for (const bad of [ethers.ZeroAddress, stranger.address, want.usdc]) {
+        await diamond.setReputationManager(bad);
+        await expect(preflight(want, 1337)).to.be.rejectedWith(/blacklist/);
+        expect(await failuresOf()).to.match(/blacklist/);
+      }
+      await diamond.setReputationManager(good);
+      await diamond.setNoReputationGetter(true);
+      await expect(preflight(want, 1337)).to.be.rejectedWith(/blacklist/);
+      expect(await failuresOf()).to.match(/blacklist/);
     });
 
     it("rejects values above the operating limit or immutable ceiling before deployment", () => {
@@ -251,14 +263,13 @@ describe("KontigoRampIntegrator deploy checks", function () {
       expect(parseUsdc("GLOBAL_DAY_CEILING_USDC", "500000")).to.equal(U(500000));
     });
 
-    it("on Base mainnet refuses any Diamond, USDC or ReputationManager other than P2P.me's", async function () {
+    it("on Base mainnet refuses any Diamond or USDC other than P2P.me's", async function () {
       const message = await preflight(want, 8453).then(
         () => "",
         (e: Error) => e.message
       );
       expect(message).to.match(/Diamond .* is not P2P.me's Base Diamond/);
       expect(message).to.match(/canonical Base USDC/);
-      expect(message).to.match(/ReputationManager .* is not P2P.me's/);
       expect(BASE_MAINNET.usdc).to.match(/^0x833589/i);
     });
 
@@ -294,6 +305,7 @@ describe("KontigoRampIntegrator deploy checks", function () {
 
     it("refuses a Diamond that does not answer getSmallOrderThreshold", async function () {
       const other = await (await ethers.getContractFactory("MockKontigoDiamond")).deploy(want.usdc);
+      await other.setReputationManager(await rm.getAddress());
       const changed = { ...want, diamond: await other.getAddress() };
       await preflight(changed, 1337);
       for (const fault of [1, 2]) {
@@ -320,10 +332,9 @@ describe("KontigoRampIntegrator deploy checks", function () {
       expect(r.warnings.join("\n")).to.match(/cancelCallbackEnabled/);
     });
 
-    it("fails on another USDC, ReputationManager or ceiling (at the deployment transaction)", async function () {
+    it("fails on another USDC or ceiling (at the deployment transaction)", async function () {
       for (const w of [
         { ...want, usdc: want.operator },
-        { ...want, reputationManager: want.operator },
         { ...want, globalDayCeiling: U(1) },
       ]) {
         expect(await failuresOf(w)).to.match(/constructor arguments are not this build/);
@@ -403,7 +414,6 @@ describe("KontigoRampIntegrator deploy checks", function () {
       const text = r.failures.join("\n");
       expect(text).to.match(/is not P2P.me's Base Diamond/);
       expect(text).to.match(/canonical Base USDC/);
-      expect(text).to.match(/is not P2P.me's Base ReputationManager/);
     });
 
     it("with PRE_WHITELIST, fails a config that is not all zero: an active one without proxyImpl, or stray words", async function () {

@@ -4,6 +4,7 @@ import {
   BASE_USDC,
   DeployExpectation,
   assertNetwork,
+  checkBlacklist,
   checkOwnerSafe,
   checkDeployed,
   parseCircles,
@@ -29,11 +30,10 @@ import {
  * The dry run and the deploy both refuse, before any transaction: an unknown
  * DRY_RUN value, a zero OWNER_SAFE, a zero operator, a circle id that is not a
  * decimal in [1, 2^256 - 1] or is repeated, a Diamond with no code or that does not
- * answer getIntegratorConfig or getSmallOrderThreshold, a ReputationManager other than
- * the one the Diamond uses, a USDC without code or not 6
- * decimals, a cap above its ceiling, a per-order cap that is not above the live small-order
- * threshold, and, on Base mainnet, a USDC other
- * than the canonical one or a zero ReputationManager. Recheck the Safe policy
+ * answer getIntegratorConfig or getSmallOrderThreshold, a Diamond without a readable
+ * ReputationManager, a USDC without code or not 6 decimals, a cap above its ceiling, a
+ * per-order cap that is not above the live small-order threshold, and, on Base mainnet,
+ * a Diamond or USDC other than the known ones. Recheck the Safe policy
  * just before proposing ownership. If this fails, the deployer remains owner.
  *
  * Usage (exactly one mode: DRY_RUN=1, DEPLOY=1 or CHECK_INTEGRATOR; anything else,
@@ -48,8 +48,7 @@ import {
  * compared byte for byte, metadata included). Nothing is sent. Integrator reads use one block.
  * The Safe policy is checked against the latest state. It fails unless DEPLOY_TX created this address from this build's
  * creation code with the configured constructor arguments; the runtime code is this
- * build with every immutable as expected (Diamond, USDC, ReputationManager,
- * ceilings, the EIP-712 domain of this chain and address); the UserProxy
+ * build with every immutable as expected (Diamond, USDC, ceilings, the EIP-712 domain of this chain and address); the UserProxy
  * implementation is the one the constructor created, with the canonical code; the
  * Safe owns the contract, the caps and the open order limit match,
  * placements are enabled, and the enabled operators
@@ -68,12 +67,10 @@ import {
  * Env (amounts in whole USDC):
  *   DIAMOND_ADDRESS            required on Base Sepolia; Base mainnet has a preset
  *   USDC_ADDRESS               required on Base Sepolia; Base mainnet has a preset
- *   REPUTATION_MANAGER         required on Base Sepolia (pass the zero address to
- *                              deploy WITHOUT the blacklist check); mainnet preset
  *   OWNER_SAFE                 Kontigo's Safe. REQUIRED on Base mainnet
  *   OWNER_SAFE_SIGNERS        approved signer addresses, comma separated, required with OWNER_SAFE
  *   OWNER_SAFE_THRESHOLD      approved signature threshold, at least 2, required with OWNER_SAFE
- *   P2PME_SEPOLIA_DEPLOYMENT  provider-confirmed Diamond,token,ReputationManager on Sepolia
+ *   P2PME_SEPOLIA_DEPLOYMENT  provider-confirmed Diamond,token on Sepolia
  *   OPERATOR_ADDRESS           Kontigo's operator wallet (Thirdweb Engine). Required
  *   CIRCLE_IDS                 7 for the VEN internal pilot, Pago Móvil channel 49
  *   PER_TX_CEILING_USDC        immutable. Required
@@ -86,14 +83,13 @@ import {
  *   MAX_IN_FLIGHT_BUYS         optional, default 1 (contract maximum 1: one open order per user)
  */
 
-const PRESETS: Record<number, { label: string; diamond?: string; usdc?: string; rm?: string }> = {
+const PRESETS: Record<number, { label: string; diamond?: string; usdc?: string }> = {
   // Same addresses as scripts/deploy-hype-house.ts.
   // Enforced on mainnet: the env cannot change them (kontigo-deploy-checks.ts).
   8453: {
     label: "Base mainnet",
     diamond: BASE_MAINNET.diamond,
     usdc: BASE_MAINNET.usdc,
-    rm: BASE_MAINNET.rm,
   },
   // The Diamond and USDC move around on Sepolia; pass them explicitly.
   84532: { label: "Base Sepolia" },
@@ -127,9 +123,6 @@ async function main() {
     env("DIAMOND_ADDRESS") || preset.diamond || ""
   );
   const usdcAddr = requireAddress("USDC_ADDRESS", env("USDC_ADDRESS") || preset.usdc || "");
-  // Required rather than defaulted to zero: silently deploying without the
-  // blacklist check because an env var was unset is how it would go missing.
-  const rmAddr = requireAddress("REPUTATION_MANAGER", env("REPUTATION_MANAGER") || preset.rm || "");
   const operatorAddr = requireAddress("OPERATOR_ADDRESS", env("OPERATOR_ADDRESS"));
   if (operatorAddr === ethers.ZeroAddress) throw new Error("OPERATOR_ADDRESS is the zero address");
   const ownerSafe = env("OWNER_SAFE") ? requireAddress("OWNER_SAFE", env("OWNER_SAFE")) : "";
@@ -158,7 +151,6 @@ async function main() {
   const want: DeployExpectation = {
     diamond: diamondAddr,
     usdc: usdcAddr,
-    reputationManager: rmAddr,
     ownerSafe,
     safeSigners: env("OWNER_SAFE_SIGNERS")
       .split(",")
@@ -197,7 +189,6 @@ async function main() {
   const ctorArgs = [
     diamondAddr,
     usdcAddr,
-    rmAddr,
     deployerAddr,
     perTxCeiling,
     perUserDayCeiling,
@@ -207,10 +198,7 @@ async function main() {
   console.log("Deployer (initial owner):", deployerAddr);
   console.log("Diamond:                 ", diamondAddr);
   console.log("USDC:                    ", usdcAddr);
-  console.log(
-    "ReputationManager:       ",
-    rmAddr === ethers.ZeroAddress ? `${rmAddr}  ** BLACKLIST CHECK DISABLED **` : rmAddr
-  );
+  console.log("ReputationManager (live):", await checkBlacklist(diamondAddr));
   console.log("Operator:                ", operatorAddr);
   console.log("Owner Safe:              ", ownerSafe || "(none: the deployer stays owner)");
   console.log("Circles:                 ", circles.join(", "));
@@ -224,24 +212,8 @@ async function main() {
       `buys ${buys}`
   );
 
-  // Prove the blacklist read decodes on the real chain before anything relies on it.
-  if (rmAddr !== ethers.ZeroAddress) {
-    const rm = new ethers.Contract(
-      rmAddr,
-      ["function rmusers(address) view returns (uint256,uint256,bool)"],
-      ethers.provider
-    );
-    const probe = await rm.rmusers(deployerAddr);
-    if (probe.length !== 3 || typeof probe[2] !== "boolean") {
-      throw new Error(
-        "ReputationManager.rmusers() did not decode as (uint256,uint256,bool). ABORT."
-      );
-    }
-    console.log(`Blacklist decode OK: rmusers(deployer) -> isBlacklisted=${probe[2]}`);
-  }
-
   console.log(
-    "Preflight OK: Diamond config and small-order threshold readable, USDC has 6 decimals."
+    "Preflight OK: Diamond config, blacklist and small-order threshold readable, USDC has 6 decimals."
   );
 
   if (DRY_RUN) {
@@ -265,7 +237,6 @@ async function main() {
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   if (!same(await integrator.diamond(), diamondAddr)) throw new Error("diamond() mismatch. ABORT.");
   if (!same(await integrator.usdc(), usdcAddr)) throw new Error("usdc() mismatch. ABORT.");
-  if (!same(await integrator.reputationManager(), rmAddr)) throw new Error("rm mismatch. ABORT.");
   if ((await integrator.perTxCeiling()) !== perTxCeiling) throw new Error("perTxCeiling mismatch");
   if ((await integrator.perUserDayCeiling()) !== perUserDayCeiling)
     throw new Error("ceiling mismatch");

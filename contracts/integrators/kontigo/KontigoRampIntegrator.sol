@@ -4,6 +4,7 @@ pragma solidity ^0.8.28;
 import { IP2PIntegrator } from "../../interfaces/IP2PIntegrator.sol";
 import { IB2BGateway } from "../../interfaces/IB2BGateway.sol";
 import { IOrderFlow } from "../../interfaces/IOrderFlow.sol";
+import { IReputationManager, IReputationManagerGetter } from "../../interfaces/IReputationManager.sol";
 import { UserProxy } from "../../base/UserProxy.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -14,11 +15,6 @@ import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { EIP712 } from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
-
-interface IReputationManagerView {
-    /// @dev Third return value is the user-level blacklist flag.
-    function rmusers(address user) external view returns (uint256, uint256, bool);
-}
 
 /// @title KontigoRampIntegrator
 /// @notice Pago Móvil deposits through the public VEN liquidity pool.
@@ -173,8 +169,6 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     IERC20 public immutable usdc;
     /// @notice The canonical UserProxy implementation, deployed by the constructor.
     address public immutable proxyImpl;
-    /// @notice p2p.me's ReputationManager (user blacklist). address(0) disables the check.
-    address public immutable reputationManager;
     /// @notice Maximum operating limits set at construction.
     uint256 public immutable perTxCeiling;
     uint256 public immutable perUserDayCeiling;
@@ -223,8 +217,6 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     /**
      * @param diamond_            P2P Diamond.
      * @param usdc_               USDC on the same chain.
-     * @param reputationManager_  p2p.me ReputationManager, or address(0) to disable the
-     *                            blacklist check (only where it is not deployed).
      * @param owner_              Owner (Kontigo's Safe in production). Ownable2Step.
      * @param perTxCeiling_       Immutable ceiling for perTxCapUsdc (6 decimals).
      * @param perUserDayCeiling_  Immutable ceiling for perUserDayCapUsdc (6 decimals).
@@ -233,7 +225,6 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     constructor(
         address diamond_,
         address usdc_,
-        address reputationManager_,
         address owner_,
         uint256 perTxCeiling_,
         uint256 perUserDayCeiling_,
@@ -242,7 +233,6 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         if (diamond_ == address(0) || usdc_ == address(0)) revert ZeroAddress();
         diamond = diamond_;
         usdc = IERC20(usdc_);
-        reputationManager = reputationManager_;
         perTxCeiling = perTxCeiling_;
         perUserDayCeiling = perUserDayCeiling_;
         globalDayCeiling = globalDayCeiling_;
@@ -390,16 +380,13 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         emit DisputeForwarded(orderId, msg.sender, IOrderFlow.appealDispute.selector);
     }
 
-    /// @notice Check the proxy, signed terms and the original wallet's reputation at placement.
+    /// @notice Check the signed terms, and P2P.me's blacklist for both the wallet and its proxy.
     function validateOrder(address user, uint256 amount, bytes32 currency) external returns (bool) {
         if (msg.sender != diamond) revert OnlyDiamond();
         address wallet = proxyOwner[user];
         if (wallet == address(0) || _placing != keccak256(abi.encode(wallet, amount, currency)))
             revert UnexpectedValidate();
-        if (reputationManager != address(0)) {
-            (, , bool blacklisted) = IReputationManagerView(reputationManager).rmusers(wallet);
-            if (blacklisted) revert Blacklisted(wallet);
-        }
+        _requireNotBlacklisted(wallet, user);
         delete _placing;
         return true;
     }
@@ -792,12 +779,35 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     /// @dev At or below its threshold the Diamond adds a fee, so the merchant would expect more
     ///      fiat than the wallet signed. Read in the placement transaction. Zero means no fee.
     function _requireNoSmallOrderFee(uint256 amount, bytes32 currency) internal view {
-        (bool ok, bytes memory out) = diamond.staticcall(
-            abi.encodeWithSignature("getSmallOrderThreshold(bytes32)", currency)
-        );
-        if (!ok || out.length < 32) revert ConfigUnreadable();
-        uint256 threshold = abi.decode(out, (uint256));
+        bytes memory call = abi.encodeWithSignature("getSmallOrderThreshold(bytes32)", currency);
+        uint256 threshold = abi.decode(_read(diamond, call, 32), (uint256));
         if (amount <= threshold) revert SmallOrderNotSupported(amount, threshold);
+    }
+
+    /// @dev P2P.me's user blacklist. The Diamond leaves this check to the integrator. Its
+    ///      ReputationManager is read at every placement, so a replacement applies at once.
+    ///      The order stops if there is none or it does not answer.
+    function _requireNotBlacklisted(address wallet, address proxy) internal view {
+        bytes memory call = abi.encodeCall(IReputationManagerGetter.getReputationManager, ());
+        address manager = abi.decode(_read(diamond, call, 32), (address));
+        if (_isBlacklisted(manager, wallet)) revert Blacklisted(wallet);
+        if (_isBlacklisted(manager, proxy)) revert Blacklisted(proxy);
+    }
+
+    function _isBlacklisted(address manager, address user) internal view returns (bool) {
+        bytes memory call = abi.encodeCall(IReputationManager.rmusers, (user));
+        return abi.decode(_read(manager, call, 96), (IReputationManager.RmUser)).isBlacklisted;
+    }
+
+    /// @dev A failed call, an address without code or a short answer all stop the order.
+    function _read(
+        address target,
+        bytes memory data,
+        uint256 minLength
+    ) internal view returns (bytes memory out) {
+        bool ok;
+        (ok, out) = target.staticcall(data);
+        if (!ok || out.length < minLength) revert ConfigUnreadable();
     }
 
     function _ensureProxy(address user) internal returns (address proxy) {

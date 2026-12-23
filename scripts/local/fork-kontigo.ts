@@ -672,15 +672,7 @@ async function setup() {
     owner = await impersonate(ethers.dataSlice(ethers.id("kontigo-fork:owner"), 12));
     operator = await impersonate(ethers.dataSlice(ethers.id("kontigo-fork:operator"), 12));
     const factory = await ethers.getContractFactory("KontigoRampIntegrator", owner);
-    integ = await factory.deploy(
-      DIAMOND,
-      USDC,
-      BASE_MAINNET.rm,
-      owner.address,
-      U("250"),
-      U("500"),
-      U("1000")
-    );
+    integ = await factory.deploy(DIAMOND, USDC, owner.address, U("250"), U("500"), U("1000"));
     await integ.waitForDeployment();
     I = await integ.getAddress();
     await (await integ.setCaps(U("5"), U("5"), U("100"), 1)).wait();

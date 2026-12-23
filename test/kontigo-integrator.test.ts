@@ -1,5 +1,5 @@
 import { expect } from "chai";
-import { ethers } from "hardhat";
+import { ethers, network } from "hardhat";
 import { time } from "@nomicfoundation/hardhat-network-helpers";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
 
@@ -12,6 +12,7 @@ describe("KontigoRampIntegrator", function () {
 
   let usdc: any;
   let diamond: any;
+  let rm: any; // P2P.me's ReputationManager, as the Diamond reports it
   let integ: any;
   let proxyIface: any; // UserProxy at the user's proxy address
   let gateway: any; // IB2BGateway ABI (named arguments) at the Diamond
@@ -170,17 +171,11 @@ describe("KontigoRampIntegrator", function () {
       await ethers.getContractFactory("MockKontigoDiamond")
     ).deploy(await usdc.getAddress());
     diamondAddr = await diamond.getAddress();
+    rm = await (await ethers.getContractFactory("MockReputationManager")).deploy();
+    await diamond.setReputationManager(await rm.getAddress());
     integ = await (
       await ethers.getContractFactory("KontigoRampIntegrator")
-    ).deploy(
-      diamondAddr,
-      await usdc.getAddress(),
-      ethers.ZeroAddress,
-      owner.address,
-      U(5000),
-      U(20000),
-      U(500000)
-    );
+    ).deploy(diamondAddr, await usdc.getAddress(), owner.address, U(5000), U(20000), U(500000));
     integAddr = await integ.getAddress();
 
     await diamond.registerIntegrator(integAddr, await integ.proxyImpl());
@@ -774,31 +769,48 @@ describe("KontigoRampIntegrator", function () {
       await integ.setCaps(U(1000), U(3000), U(100000), 0);
       await expect(buyFor(P(10))).to.be.revertedWithCustomError(integ, "TooManyOpenOrders");
     });
-    it("a blacklisted user is refused", async function () {
-      const rm = await (await ethers.getContractFactory("MockReputationManager")).deploy();
-      const gated = await (
-        await ethers.getContractFactory("KontigoRampIntegrator")
-      ).deploy(
-        diamondAddr,
-        await usdc.getAddress(),
-        await rm.getAddress(),
-        owner.address,
-        U(5000),
-        U(20000),
-        U(500000)
-      );
-      await diamond.registerIntegrator(await gated.getAddress(), await gated.proxyImpl());
-      await gated.finishPilot();
-      await gated.setCaps(U(1000), U(3000), U(100000), 1);
-      await gated.setCircle(CIRCLE, true);
-      await gated.setOperator(operator.address, true);
-      await gated.setVerified([user.address], true);
-      await rm.setUser(user.address, 5, 1, true);
-      await expect(buyFor(P(10), user, gated))
+  });
+
+  describe("P2P.me's user blacklist", function () {
+    const refused = (args: any[]) =>
+      expect(buyFor(P(10)))
         .to.be.revertedWithCustomError(proxyIface, "CallFailed")
-        .withArgs(gated.interface.encodeErrorResult("Blacklisted", [user.address]));
-      await rm.setUser(user.address, 5, 1, false);
-      await expect(buyFor(P(10), user, gated)).to.not.be.reverted;
+        .withArgs(integ.interface.encodeErrorResult(args[0], args.slice(1)));
+
+    it("refuses a flagged wallet or a flagged proxy, and accepts once the flag is lifted", async function () {
+      for (const who of [user.address, proxyOf]) {
+        await rm.setUser(who, 5, 1, true);
+        await refused(["Blacklisted", who]);
+        await rm.setUser(who, 5, 1, false);
+      }
+      await expect(buyFor(P(10))).to.emit(integ, "BuyPlaced");
+    });
+
+    it("asks the Diamond for the ReputationManager at every placement", async function () {
+      const next = await (await ethers.getContractFactory("MockReputationManager")).deploy();
+      await next.setBlacklisted(user.address, true);
+      await diamond.setReputationManager(await next.getAddress());
+      await refused(["Blacklisted", user.address]);
+      await diamond.setReputationManager(await rm.getAddress());
+      await expect(buyFor(P(10))).to.emit(integ, "BuyPlaced");
+    });
+
+    it("stops the order when the blacklist cannot be read", async function () {
+      // Zero, an address without code and a contract without rmusers.
+      for (const bad of [ethers.ZeroAddress, stranger.address, await usdc.getAddress()]) {
+        await diamond.setReputationManager(bad);
+        await refused(["ConfigUnreadable"]);
+      }
+      const address = await rm.getAddress();
+      await diamond.setReputationManager(address);
+      await diamond.setNoReputationGetter(true);
+      await refused(["ConfigUnreadable"]);
+      await diamond.setNoReputationGetter(false);
+      const code = await ethers.provider.getCode(address);
+      await network.provider.send("hardhat_setCode", [address, "0x60406000f3"]); // two words, not three
+      await refused(["ConfigUnreadable"]);
+      await network.provider.send("hardhat_setCode", [address, code]);
+      await expect(buyFor(P(10))).to.emit(integ, "BuyPlaced");
     });
   });
 
@@ -843,18 +855,10 @@ describe("KontigoRampIntegrator", function () {
     it("the constructor rejects a zero Diamond or USDC", async function () {
       const F = await ethers.getContractFactory("KontigoRampIntegrator");
       await expect(
-        F.deploy(
-          ethers.ZeroAddress,
-          await usdc.getAddress(),
-          ethers.ZeroAddress,
-          owner.address,
-          1,
-          1,
-          1
-        )
+        F.deploy(ethers.ZeroAddress, await usdc.getAddress(), owner.address, 1, 1, 1)
       ).to.be.revertedWithCustomError(integ, "ZeroAddress");
       await expect(
-        F.deploy(diamondAddr, ethers.ZeroAddress, ethers.ZeroAddress, owner.address, 1, 1, 1)
+        F.deploy(diamondAddr, ethers.ZeroAddress, owner.address, 1, 1, 1)
       ).to.be.revertedWithCustomError(integ, "ZeroAddress");
     });
   });
@@ -1235,15 +1239,7 @@ describe("KontigoRampIntegrator", function () {
     beforeEach(async () => {
       pilot = await (
         await ethers.getContractFactory("KontigoRampIntegrator")
-      ).deploy(
-        diamondAddr,
-        await usdc.getAddress(),
-        ethers.ZeroAddress,
-        owner.address,
-        U(250),
-        U(500),
-        U(1000)
-      );
+      ).deploy(diamondAddr, await usdc.getAddress(), owner.address, U(250), U(500), U(1000));
       await diamond.registerIntegrator(await pilot.getAddress(), await pilot.proxyImpl());
       await pilot.setOperator(operator.address, true);
       await pilot.setCircle(CIRCLE, true);
