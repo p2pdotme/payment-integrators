@@ -1911,6 +1911,74 @@ describe("KontigoRampIntegrator", function () {
     });
   });
 
+  describe("a Diamond upgrade that adds a field to the order's dispute", function () {
+    beforeEach(async function () {
+      // Same address and storage, with the previous code behind the new getter.
+      const previous = ethers.dataSlice(ethers.id("kontigo:previous-diamond"), 12);
+      const code = await ethers.provider.getCode(diamondAddr);
+      await network.provider.send("hardhat_setCode", [previous, code]);
+      const grown = await (
+        await ethers.getContractFactory("MockGrownOrderDiamond")
+      ).deploy(previous);
+      const upgraded = await ethers.provider.getCode(await grown.getAddress());
+      await network.provider.send("hardhat_setCode", [diamondAddr, upgraded]);
+    });
+
+    it("changes the layout every typed reader expects", async function () {
+      const id = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      await expect(diamond.getOrdersById(id)).to.be.rejected;
+      const old = diamond.interface.getFunction("getOrdersById").format("full");
+      const added = old.replace("uint256 accountNumber)", "uint256 accountNumber, uint256 added)");
+      expect(added).to.not.equal(old);
+      const o = await new ethers.Contract(diamondAddr, [added], ethers.provider).getOrdersById(id);
+      expect([o.id, o.user, o.recipientAddr, o.amount, o.currency]).to.deep.equal([
+        id,
+        proxyOf,
+        user.address,
+        U(10),
+        VEN,
+      ]);
+    });
+
+    it("still cancels, reconciles, disputes and releases orders", async function () {
+      const cancelled = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      await integ.connect(operator).cancel(cancelled);
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+
+      const paid = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      await diamond.connect(merchant).simulateOrderAccepted(paid);
+      await expect(integ.connect(operator).cancel(paid))
+        .to.be.revertedWithCustomError(integ, "OperatorCannotCancel")
+        .withArgs(1);
+      await integ.connect(user).markPaid(paid);
+      await diamond.simulateOrderCancelledNoCallback(paid);
+      await expect(integ.reconcile(paid)).to.emit(integ, "BuyCancelled");
+      await time.increase(16 * 60);
+      await integ.connect(user).raiseDispute(paid, 4821n);
+      expect(await diamond.disputeRedactTransId(paid)).to.equal(4821n);
+
+      const silent = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      await diamond.simulateOrderCompleteNoCallback(silent);
+      await expect(integ.reconcile(silent)).to.emit(integ, "BuyCompletionObserved");
+
+      const stuck = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      await diamond.simulateOrderCompleteNoCallback(stuck);
+      await diamond.setReportedRecipient(stuck, stranger.address);
+      await expect(integ.reconcile(stuck)).to.be.revertedWithCustomError(integ, "ConfigUnreadable");
+      await integ.releaseFinishedOrder(stuck);
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+    });
+
+    it("changes nothing if the order cannot be read at all", async function () {
+      const id = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      await network.provider.send("hardhat_setCode", [diamondAddr, "0x"]);
+      for (const call of [integ.reconcile(id), integ.releaseFinishedOrder(id)]) {
+        await expect(call).to.be.revertedWithCustomError(integ, "ConfigUnreadable");
+      }
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+    });
+  });
+
   describe("small-order threshold", function () {
     const PRICE = 100_123_456n;
     const setThreshold = (threshold: bigint) => diamond.setBuyPrice(VEN, PRICE, threshold, 50_000n);

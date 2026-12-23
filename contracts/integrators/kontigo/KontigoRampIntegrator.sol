@@ -359,7 +359,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         Buy storage order = _active(orderId);
         if (msg.sender != order.user) {
             if (!operator[msg.sender]) revert NotAuthorized();
-            uint8 status = IOrderFlow(diamond).getOrdersById(orderId).status;
+            (, , , uint8 status) = _readOrder(orderId);
             if (status != ST_PLACED) revert OperatorCannotCancel(status);
         }
         _exec(order.user, abi.encodeCall(IOrderFlow.cancelOrder, (orderId)));
@@ -370,14 +370,14 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     function reconcile(uint256 orderId) external nonReentrant {
         Buy memory order = _buys[orderId];
         if (order.user == address(0)) return;
-        IOrderFlow.OrderView memory o = IOrderFlow(diamond).getOrdersById(orderId);
-        if (o.status == ST_COMPLETED) {
-            _complete(orderId, order, o.user, o.amount, o.recipientAddr, true);
-        } else if (o.status == ST_CANCELLED && !order.released) {
-            if (o.user != userProxy(order.user)) revert ConfigUnreadable();
+        (uint256 amount, address proxy, address recipient, uint8 status) = _readOrder(orderId);
+        if (status == ST_COMPLETED) {
+            _complete(orderId, order, proxy, amount, recipient, true);
+        } else if (status == ST_CANCELLED && !order.released) {
+            if (proxy != userProxy(order.user)) revert ConfigUnreadable();
             _cancel(orderId, order);
         } else return;
-        emit Reconciled(orderId, o.status);
+        emit Reconciled(orderId, status);
     }
 
     /// @notice A wallet with gas may raise a dispute on its own order directly.
@@ -535,7 +535,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     ///      manual review still work if the order can be matched later.
     function releaseFinishedOrder(uint256 orderId) external onlyOwner nonReentrant {
         Buy storage order = _active(orderId);
-        uint8 status = IOrderFlow(diamond).getOrdersById(orderId).status;
+        (, , , uint8 status) = _readOrder(orderId);
         if (status != ST_COMPLETED && status != ST_CANCELLED) revert OrderNotFinished(status);
         order.released = true;
         delete inFlightBuys[order.user];
@@ -793,7 +793,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     function _disputeOwner(uint256 orderId) internal view returns (address user) {
         if (IB2BGateway(diamond).getOrderIntegrator(orderId) != address(this))
             revert UnknownOrder();
-        user = proxyOwner[IOrderFlow(diamond).getOrdersById(orderId).user];
+        (, address proxy, , ) = _readOrder(orderId);
+        user = proxyOwner[proxy];
         if (user == address(0)) revert UnknownOrder();
     }
 
@@ -846,6 +847,25 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
             word1 := mload(add(out, 0x40))
         }
         return (true, word1 == 0);
+    }
+
+    /// @dev Words 0, 6, 7 and 11 of the order. Read raw (hype-house), so a Diamond upgrade that
+    ///      adds a field after them, such as in the dispute, cannot block a cancellation, a
+    ///      reconciliation, a dispute or the release of a finished order.
+    function _readOrder(
+        uint256 orderId
+    ) internal view returns (uint256 amount, address user, address recipient, uint8 status) {
+        // The offset of the order, then its first 12 words.
+        bytes memory call = abi.encodeCall(IOrderFlow.getOrdersById, (orderId));
+        bytes memory out = _read(diamond, call, 13 * 32);
+        uint256[3] memory words;
+        assembly ("memory-safe") {
+            amount := mload(add(out, 0x40))
+            mstore(words, mload(add(out, 0x100)))
+            mstore(add(words, 0x20), mload(add(out, 0x120)))
+            mstore(add(words, 0x40), mload(add(out, 0x1a0)))
+        }
+        return (amount, address(uint160(words[0])), address(uint160(words[1])), uint8(words[2]));
     }
 
     /// @dev At or below its threshold the Diamond adds a fee, so the merchant would expect more

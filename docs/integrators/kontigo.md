@@ -79,6 +79,10 @@ to the user before signing. The Diamond accepts a BUY dispute from 15 minutes to
 24 hours after placement. The wallet or an operator can forward `appealDispute`,
 which carries no details.
 
+Cancellation, reconciliation, disputes and `releaseFinishedOrder` read only the
+order's amount, user, recipient and status, by position. They keep working if a
+Diamond upgrade adds a field after those, for example in the dispute.
+
 ## Limits and recovery
 
 Kontigo uses USDC volume limits per order, per wallet per UTC day and globally per
