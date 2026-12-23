@@ -455,6 +455,10 @@ describe("KontigoRampIntegrator", function () {
             integ.connect(operator).raiseDisputeFor(b3, DIGITS, deadline, sig)
           ).to.be.revertedWithCustomError(integ, "BadIntent");
         }
+        const signed = await signDispute(b3, DIGITS, deadline);
+        await expect(
+          integ.connect(operator).raiseDisputeFor(b3, DIGITS + 1n, deadline, signed)
+        ).to.be.revertedWithCustomError(integ, "BadIntent");
         expect(await diamond.buyDisputeStatus(b3)).to.equal(0);
       });
 
