@@ -72,7 +72,7 @@ import {
  *   OWNER_SAFE_SIGNERS        approved signer addresses, comma separated, required with OWNER_SAFE
  *   OWNER_SAFE_THRESHOLD      approved signature threshold, at least 2, required with OWNER_SAFE
  *   P2PME_SEPOLIA_DEPLOYMENT  provider-confirmed Diamond,token on Sepolia
- *   OPERATOR_ADDRESS           Kontigo's operator wallet (Thirdweb Engine). Required
+ *   OPERATOR_ADDRESS           Kontigo's operator wallet. Required
  *   CIRCLE_IDS                 7 for the VEN internal pilot, Pago Móvil channel 49
  *   PER_TX_CEILING_USDC        immutable. Required
  *   PER_USER_DAY_CEILING_USDC  immutable. Required
