@@ -25,7 +25,7 @@ are pending.
    `1`, kind `1`, with a single-use nonce and a deadline. The existing client sets
    the reserved `payoutCommit` field to zero. Kontigo performs its own KYC
    and fraud checks.
-   For both signatures below, the contract accepts the wallet's own key first and
+   For every signature below, the contract accepts the wallet's own key first and
    then ERC-1271. A wallet with an EIP-7702 delegation can therefore keep signing
    with its key, even if its delegate does not implement ERC-1271.
    Check VEN availability, circle status and per-order capacity for
@@ -60,9 +60,24 @@ The Kontigo keeper reads the live order windows. When an order stays PLACED,
 call `assignMerchants` once in the permitted window. After expiry, close the
 order and verify closure. Only replace an order that was never accepted and
 still fits the retry and volume limits. Never replace an accepted order.
-A user who paid before cancellation may need recovery. For a BUY marked
-PAID and then cancelled, the wallet or operator can forward `raiseDispute`
-and `appealDispute` through the original proxy when the Diamond allows it.
+
+An operator can call `cancel(orderId)` only while the Diamond reports the order as
+PLACED. Once a merchant accepts, it reverts with `OperatorCannotCancel(status)`,
+because the user may have sent the bolívares without being marked paid yet, and
+cancelling then would lose the dispute. The wallet can still cancel until it is
+marked paid. An accepted order that nobody pays closes when it expires on the
+Diamond.
+
+A user who paid before cancellation may need recovery. For a BUY marked PAID and
+then cancelled, the wallet can call `raiseDispute(orderId, redactTransId)` directly
+with gas, where `redactTransId` is the last 4 digits of the bank transfer. An
+operator can only relay `raiseDisputeFor(orderId, redactTransId, deadline, signature)`
+with the wallet's signature over those digits. Its EIP-712 type is
+`RaiseDispute(uint256 orderId,uint256 redactTransId,uint256 deadline)`, in the same
+domain as the other two. A dispute lost on wrong details is final, so show the digits
+to the user before signing. The Diamond accepts a BUY dispute from 15 minutes to
+24 hours after placement. The wallet or an operator can forward `appealDispute`,
+which carries no details.
 
 ## Limits and recovery
 

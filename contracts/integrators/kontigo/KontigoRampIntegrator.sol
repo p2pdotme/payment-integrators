@@ -25,6 +25,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
 
     uint256 internal constant PILOT_CAP = 5e6;
     uint8 internal constant KIND_BUY = 1;
+    uint8 internal constant ST_PLACED = 0;
     uint8 internal constant ST_COMPLETED = 3;
     uint8 internal constant ST_CANCELLED = 4;
 
@@ -36,6 +37,9 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     /// @notice V1 payment message authorized by the wallet. Its domain binds the chain and this deployment.
     bytes32 public constant MARK_PAID_TYPEHASH =
         keccak256("MarkPaid(uint256 orderId,uint256 deadline)");
+    /// @notice V1 dispute authorized by the wallet, with the last 4 digits of its bank transfer.
+    bytes32 public constant RAISE_DISPUTE_TYPEHASH =
+        keccak256("RaiseDispute(uint256 orderId,uint256 redactTransId,uint256 deadline)");
 
     // ─── Types ───────────────────────────────────────────────────────
     struct PlaceParams {
@@ -81,6 +85,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     error NotVerified(address user);
     error Suspended(address user);
     error AlreadyMarkedPaid();
+    /// @dev Only the wallet may cancel once a merchant has accepted.
+    error OperatorCannotCancel(uint8 status);
     error Blacklisted(address user);
     error CircleNotAllowed(uint256 circleId);
     error OverPerTxCap();
@@ -321,11 +327,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         bytes calldata signature
     ) external nonReentrant onlyOperator {
         Buy storage order = _active(orderId);
-        if (block.timestamp > deadline) revert IntentExpired();
-        bytes32 digest = _hashTypedDataV4(
-            keccak256(abi.encode(MARK_PAID_TYPEHASH, orderId, deadline))
-        );
-        if (!_isSignedBy(order.user, digest, signature)) revert BadIntent();
+        bytes32 message = keccak256(abi.encode(MARK_PAID_TYPEHASH, orderId, deadline));
+        _requireSigned(order.user, message, deadline, signature);
         _markPaid(orderId, order);
     }
 
@@ -342,9 +345,15 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     }
 
     /// @notice Request cancellation before payment. The Diamond decides whether the order can close.
+    /// @dev An operator can only cancel before a merchant accepts. After that the user may have
+    ///      sent the bolívares, and cancelling an order not marked paid would lose the dispute.
     function cancel(uint256 orderId) external nonReentrant {
         Buy storage order = _active(orderId);
-        _onlyUserOrOperator(order.user);
+        if (msg.sender != order.user) {
+            if (!operator[msg.sender]) revert NotAuthorized();
+            uint8 status = IOrderFlow(diamond).getOrdersById(orderId).status;
+            if (status != ST_PLACED) revert OperatorCannotCancel(status);
+        }
         _exec(order.user, abi.encodeCall(IOrderFlow.cancelOrder, (orderId)));
         emit CancelRequested(orderId, msg.sender);
     }
@@ -363,19 +372,42 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         emit Reconciled(orderId, o.status);
     }
 
-    /// @notice Raise a dispute on an order placed through this integrator, as order.user.
+    /// @notice A wallet with gas may raise a dispute on its own order directly.
     /// @param  orderId The order.
     /// @param  redactTransId Last 4 digits of the bank transfer.
     function raiseDispute(uint256 orderId, uint256 redactTransId) external nonReentrant {
         address u = _disputeOwner(orderId);
-        _exec(u, abi.encodeCall(IOrderFlow.raiseDispute, (orderId, redactTransId)));
+        if (msg.sender != u) revert NotAuthorized();
+        _raiseDispute(orderId, redactTransId, u);
+    }
+
+    /// @notice Relay a dispute the wallet signed. A dispute lost on wrong details is final, so
+    ///         an operator cannot choose them. The Diamond accepts one dispute per order.
+    function raiseDisputeFor(
+        uint256 orderId,
+        uint256 redactTransId,
+        uint256 deadline,
+        bytes calldata signature
+    ) external nonReentrant onlyOperator {
+        address u = _disputeOwner(orderId);
+        bytes32 message = keccak256(
+            abi.encode(RAISE_DISPUTE_TYPEHASH, orderId, redactTransId, deadline)
+        );
+        _requireSigned(u, message, deadline, signature);
+        _raiseDispute(orderId, redactTransId, u);
+    }
+
+    function _raiseDispute(uint256 orderId, uint256 redactTransId, address user) internal {
+        _exec(user, abi.encodeCall(IOrderFlow.raiseDispute, (orderId, redactTransId)));
         emit DisputeForwarded(orderId, msg.sender, IOrderFlow.raiseDispute.selector);
     }
 
     /// @notice Appeal an open dispute to the next tier, as order.user.
+    /// @dev An appeal carries no details, so an operator may send it before the window closes.
     /// @param  orderId The order.
     function appealDispute(uint256 orderId) external nonReentrant {
         address u = _disputeOwner(orderId);
+        if (msg.sender != u && !operator[msg.sender]) revert NotAuthorized();
         _exec(u, abi.encodeCall(IOrderFlow.appealDispute, (orderId)));
         emit DisputeForwarded(orderId, msg.sender, IOrderFlow.appealDispute.selector);
     }
@@ -721,10 +753,6 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         UserProxy(userProxy(user)).execute(diamond, data, address(usdc), 0);
     }
 
-    function _onlyUserOrOperator(address user) internal view {
-        if (msg.sender != user && !operator[msg.sender]) revert NotAuthorized();
-    }
-
     /// @dev Disputes open after an order is terminal, when its record may be gone, so
     ///      ownership is read from the Diamond: the order came through this integrator
     ///      and its order.user is a proxy this contract deployed.
@@ -733,7 +761,6 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
             revert UnknownOrder();
         user = proxyOwner[IOrderFlow(diamond).getOrdersById(orderId).user];
         if (user == address(0)) revert UnknownOrder();
-        _onlyUserOrOperator(user);
     }
 
     function _useIntent(Signed calldata s, PlaceParams calldata p) internal {
@@ -747,6 +774,17 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         // the live price gives, and every Kontigo order carries the exact amount quoted.
         if (p.fiatAmountLimit == 0) revert ZeroFiatAmount();
         if (p.currency == "VEN" && p.fiatAmountLimit % 10_000 != 0) revert FractionalCent();
+    }
+
+    /// @dev `message` is the EIP-712 struct hash the wallet signed, valid until `deadline`.
+    function _requireSigned(
+        address wallet,
+        bytes32 message,
+        uint256 deadline,
+        bytes calldata signature
+    ) internal view {
+        if (block.timestamp > deadline) revert IntentExpired();
+        if (!_isSignedBy(wallet, _hashTypedDataV4(message), signature)) revert BadIntent();
     }
 
     /// @dev Accepts the wallet's own key first, then ERC-1271. A wallet with an EIP-7702

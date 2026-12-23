@@ -387,14 +387,92 @@ describe("KontigoRampIntegrator", function () {
       expect(await integ.inFlightBuys(user.address)).to.equal(0n);
     });
 
-    it("forwards the dispute through the proxy after the record was closed", async function () {
+    it("forwards the wallet's own dispute through the proxy, and nobody else's", async function () {
       await time.increase(16 * 60);
-      await expect(integ.connect(stranger).raiseDispute(b3, 4821n)).to.be.revertedWithCustomError(
-        integ,
-        "NotAuthorized"
-      );
+      for (const other of [stranger, operator, owner]) {
+        await expect(integ.connect(other).raiseDispute(b3, 4821n)).to.be.revertedWithCustomError(
+          integ,
+          "NotAuthorized"
+        );
+      }
       await integ.connect(user).raiseDispute(b3, 4821n);
       expect(await diamond.buyDisputeStatus(b3)).to.equal(1);
+    });
+
+    describe("relayed with the wallet's signature", function () {
+      const DIGITS = 4821n;
+      let deadline: bigint;
+      const signDispute = (id: bigint, digits: bigint, until: bigint, signer = user) =>
+        signer.signTypedData(
+          domain(),
+          {
+            RaiseDispute: [
+              { name: "orderId", type: "uint256" },
+              { name: "redactTransId", type: "uint256" },
+              { name: "deadline", type: "uint256" },
+            ],
+          },
+          { orderId: id, redactTransId: digits, deadline: until }
+        );
+
+      beforeEach(async function () {
+        await time.increase(16 * 60);
+        deadline = BigInt(await time.latest()) + 300n;
+      });
+
+      it("raises the dispute once with the signed digits", async function () {
+        const sig = await signDispute(b3, DIGITS, deadline);
+        const relay = () => integ.connect(operator).raiseDisputeFor(b3, DIGITS, deadline, sig);
+        await expect(relay())
+          .to.emit(integ, "DisputeForwarded")
+          .withArgs(b3, operator.address, ethers.id("raiseDispute(uint256,uint256)").slice(0, 10));
+        expect(await diamond.buyDisputeStatus(b3)).to.equal(1);
+        expect(await diamond.disputeRedactTransId(b3)).to.equal(DIGITS);
+        await expect(relay())
+          .to.be.revertedWithCustomError(proxyIface, "CallFailed")
+          .withArgs(diamondError("CannotRaiseDisputeTwice"));
+      });
+
+      it("refuses other digits, order, deadline or signer, and a payment notice", async function () {
+        const paid = await user.signTypedData(
+          domain(),
+          {
+            MarkPaid: [
+              { name: "orderId", type: "uint256" },
+              { name: "deadline", type: "uint256" },
+            ],
+          },
+          { orderId: b3, deadline }
+        );
+        for (const sig of [
+          await signDispute(b3, DIGITS + 1n, deadline),
+          await signDispute(b3 + 1n, DIGITS, deadline),
+          await signDispute(b3, DIGITS, deadline + 1n),
+          await signDispute(b3, DIGITS, deadline, stranger),
+          paid,
+        ]) {
+          await expect(
+            integ.connect(operator).raiseDisputeFor(b3, DIGITS, deadline, sig)
+          ).to.be.revertedWithCustomError(integ, "BadIntent");
+        }
+        expect(await diamond.buyDisputeStatus(b3)).to.equal(0);
+      });
+
+      it("refuses an expired signature, another relayer and an order from elsewhere", async function () {
+        const sig = await signDispute(b3, DIGITS, deadline);
+        await expect(
+          integ.connect(stranger).raiseDisputeFor(b3, DIGITS, deadline, sig)
+        ).to.be.revertedWithCustomError(integ, "NotAuthorized");
+        await expect(
+          integ
+            .connect(operator)
+            .raiseDisputeFor(999n, DIGITS, deadline, await signDispute(999n, DIGITS, deadline))
+        ).to.be.revertedWithCustomError(integ, "UnknownOrder");
+        await time.increaseTo(deadline + 1n);
+        await expect(
+          integ.connect(operator).raiseDisputeFor(b3, DIGITS, deadline, sig)
+        ).to.be.revertedWithCustomError(integ, "IntentExpired");
+      });
     });
 
     it("forwards an appeal through the proxy, for the user or the operator only", async function () {
@@ -484,6 +562,7 @@ describe("KontigoRampIntegrator", function () {
       "function cancel(uint256)",
       "function reconcile(uint256)",
       "function raiseDispute(uint256,uint256)",
+      "function raiseDisputeFor(uint256,uint256,uint256,bytes)",
       "function appealDispute(uint256)",
       "function setVerified(address[],bool)",
       "function setPaused(bool)",
@@ -510,6 +589,7 @@ describe("KontigoRampIntegrator", function () {
       "error EntryPaused()",
       "error Suspended(address)",
       "error AlreadyMarkedPaid()",
+      "error OperatorCannotCancel(uint8)",
       "error NotVerified(address)",
       "error Blacklisted(address)",
       "error CircleNotAllowed(uint256)",
@@ -832,7 +912,7 @@ describe("KontigoRampIntegrator", function () {
       );
     });
 
-    it("only the user or operator may cancel or dispute", async function () {
+    it("only the user or operator may cancel, and only the user may dispute", async function () {
       const id = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
       await expect(integ.connect(stranger).cancel(id)).to.be.revertedWithCustomError(
         integ,
@@ -850,6 +930,29 @@ describe("KontigoRampIntegrator", function () {
         integ,
         "UnknownOrder"
       );
+    });
+
+    it("once a merchant accepts, only the wallet can cancel, and only until it pays", async function () {
+      const refuseOperator = (id: bigint, status: number) =>
+        expect(integ.connect(operator).cancel(id))
+          .to.be.revertedWithCustomError(integ, "OperatorCannotCancel")
+          .withArgs(status);
+      const accepted = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      await diamond.connect(merchant).simulateOrderAccepted(accepted);
+      await refuseOperator(accepted, 1);
+      expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+      await expect(integ.connect(user).cancel(accepted))
+        .to.emit(integ, "CancelRequested")
+        .withArgs(accepted, user.address);
+      expect((await diamond.getOrdersById(accepted)).status).to.equal(4);
+
+      const paid = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      await diamond.connect(merchant).simulateOrderAccepted(paid);
+      await integ.connect(user).markPaid(paid);
+      await refuseOperator(paid, 2);
+      await expect(integ.connect(user).cancel(paid))
+        .to.be.revertedWithCustomError(proxyIface, "CallFailed")
+        .withArgs(diamondError("OrderStatusInvalid"));
     });
 
     it("the constructor rejects a zero Diamond or USDC", async function () {
