@@ -182,7 +182,8 @@ matches no verified shortfall stays in the integrator.
 
 If either the attribution or amount remains unclear, keep the case open and
 contact P2P.me. Never infer payment from an event or balance alone. The contract
-has no payout for an order with both an incorrect amount and a misrouted transfer.
+has no payout for a misrouted transfer when the order also reports another amount,
+user or recipient.
 
 ## Operations
 

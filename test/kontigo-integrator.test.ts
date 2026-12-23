@@ -1418,6 +1418,58 @@ describe("KontigoRampIntegrator", function () {
       await relay(wallet.address, wallet);
     });
 
+    /** Pays and loses an order of `wallet`, then relays its dispute signed by `disputeSigner`. */
+    async function dispute(wallet: string, signer: any, disputeSigner = signer) {
+      await integ.connect(verifier).setVerified([wallet], true);
+      const p = P(10);
+      const deadline = BigInt(await time.latest()) + 3600n;
+      const nonce = nextNonce++;
+      const sig = await signIntent(1, p, nonce, deadline, signer, wallet);
+      const signed = { user: wallet, nonce, deadline, sig };
+      const id = await orderIdOf(await integ.connect(operator).placeBuyFor(p, signed), "BuyPlaced");
+      await diamond.connect(merchant).simulateOrderAccepted(id);
+      const uint = (name: string) => ({ name, type: "uint256" });
+      const paid = await signer.signTypedData(
+        domain(),
+        { MarkPaid: [uint("orderId"), uint("deadline")] },
+        { orderId: id, deadline }
+      );
+      await integ.connect(operator).markPaidFor(id, deadline, paid);
+      await diamond.simulateOrderCancelled(id);
+      await time.increase(16 * 60);
+      const claim = await disputeSigner.signTypedData(
+        domain(),
+        { RaiseDispute: [uint("orderId"), uint("redactTransId"), uint("deadline")] },
+        { orderId: id, redactTransId: 4821n, deadline }
+      );
+      await integ.connect(operator).raiseDisputeFor(id, 4821n, deadline, claim);
+      expect(await diamond.disputeRedactTransId(id)).to.equal(4821n);
+    }
+
+    it("relays a dispute signed by an ERC-1271 account's key, and refuses another key's", async function () {
+      const factory: any = await (
+        await ethers.getContractFactory("Account1271Factory")
+      ).deploy(stranger.address);
+      const account = await factory["getAddress(address,uint256)"](user.address, 0n);
+      await factory.createAccount(user.address, 0n);
+      await dispute(account, user);
+      await expect(dispute(account, user, stranger)).to.be.revertedWithCustomError(
+        integ,
+        "BadIntent"
+      );
+    });
+
+    it("relays a dispute signed by the own key of a wallet with an EIP-7702 delegate", async function () {
+      const wallet = ethers.Wallet.createRandom();
+      const delegate = await ethers.provider.getCode(await usdc.getAddress());
+      await ethers.provider.send("hardhat_setCode", [wallet.address, delegate]);
+      await dispute(wallet.address, wallet);
+      await expect(dispute(wallet.address, wallet, stranger)).to.be.revertedWithCustomError(
+        integ,
+        "BadIntent"
+      );
+    });
+
     it("refuses a payment notice from another key for a wallet with code", async function () {
       const wallet = ethers.Wallet.createRandom();
       const delegate = await ethers.provider.getCode(await usdc.getAddress());
