@@ -85,7 +85,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     error NotAuthorized();
     error EntryPaused();
     error NotVerified(address user);
-    /// @dev An operator and the verifier can never be the same key.
+    /// @dev An operator can never be the owner or the verifier too.
     error RoleConflict(address who);
     error Suspended(address user);
     error AlreadyMarkedPaid();
@@ -764,9 +764,16 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         revert RenounceDisabled();
     }
 
+    /// @dev An operator cannot become the owner. The constructor also sets the first owner here.
+    function _transferOwnership(address newOwner) internal override {
+        if (operator[newOwner]) revert RoleConflict(newOwner);
+        super._transferOwnership(newOwner);
+    }
+
     /// @notice Enable or disable an operator (Kontigo's backend signer).
+    /// @dev Never the owner or the verifier, so the key that relays orders cannot verify wallets.
     function setOperator(address who, bool enabled) external onlyOwner {
-        if (enabled && who == verifier) revert RoleConflict(who);
+        if (enabled && (who == owner() || who == verifier)) revert RoleConflict(who);
         operator[who] = enabled;
         emit OperatorSet(who, enabled);
     }

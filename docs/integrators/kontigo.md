@@ -244,8 +244,9 @@ user or recipient.
   internal wallets individually after KYC. After the pilot, the owner may give that
   right to one separate key with `setVerifier(address)`. That key can only verify
   wallets or withdraw their verification, and only the owner sets, replaces or
-  removes it. The contract refuses the same address as operator and verifier with
-  `RoleConflict(address)`. With no verifier set, only the owner verifies.
+  removes it. The contract refuses an operator that is also the verifier or the owner
+  with `RoleConflict(address)`, and an operator cannot accept ownership. With no verifier
+  set, only the owner verifies.
 - An operator can block a wallet at once: `setVerified([wallet], false)` withdraws its
   verification, and `setSuspended(wallet, true)` blocks new orders whatever later
   verifications say. Only the owner can lift a suspension. Orders already open can

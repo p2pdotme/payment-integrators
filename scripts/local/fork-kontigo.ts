@@ -546,6 +546,8 @@ const scenarios: Record<string, () => Promise<void>> = {
     check(denied === "NotAuthorized()", `an operator cannot verify after the pilot: ${denied}`);
     const both = await errorOf(() => asOwner.setOperator.staticCall(key.address, true));
     check(both === `RoleConflict(${key.address})`, `the verifier cannot be an operator: ${both}`);
+    const self = await errorOf(() => asOwner.setOperator.staticCall(owner.address, true));
+    check(self === `RoleConflict(${owner.address})`, `nor can the owner: ${self}`);
     await (await asVerifier.setVerified([user.address], true)).wait();
     const o = await place(user);
     check((await status(o)) === "PLACED", "a wallet the verifier approved can deposit");

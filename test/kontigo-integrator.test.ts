@@ -1230,6 +1230,41 @@ describe("KontigoRampIntegrator", function () {
     });
   });
 
+  describe("the owner is never an operator", function () {
+    const conflict = (call: Promise<unknown>, who: string) =>
+      expect(call).to.be.revertedWithCustomError(integ, "RoleConflict").withArgs(who);
+
+    it("refuses its own address as operator", async function () {
+      await conflict(integ.setOperator(owner.address, true), owner.address);
+      expect(await integ.operator(owner.address)).to.equal(false);
+      await integ.setOperator(owner.address, false);
+    });
+
+    it("refuses to hand ownership to an operator until it is disabled", async function () {
+      await integ.transferOwnership(operator.address);
+      await conflict(integ.connect(operator).acceptOwnership(), operator.address);
+      expect(await integ.owner()).to.equal(owner.address);
+      await integ.setOperator(operator.address, false);
+      await integ.connect(operator).acceptOwnership();
+      expect(await integ.owner()).to.equal(operator.address);
+      await integ.connect(operator).setOperator(owner.address, true);
+      expect(await integ.operator(owner.address)).to.equal(true);
+    });
+
+    it("refuses the handoff if the pending owner is enabled as operator meanwhile", async function () {
+      await integ.transferOwnership(stranger.address);
+      await integ.setOperator(stranger.address, true);
+      await conflict(integ.connect(stranger).acceptOwnership(), stranger.address);
+      expect([await integ.owner(), await integ.pendingOwner()]).to.deep.equal([
+        owner.address,
+        stranger.address,
+      ]);
+      await integ.setOperator(stranger.address, false);
+      await integ.connect(stranger).acceptOwnership();
+      expect(await integ.owner()).to.equal(stranger.address);
+    });
+  });
+
   describe("an open order's record is never overwritten", function () {
     it("a BUY that comes back with the id of another user's open BUY reverts OrderIdInUse and that order keeps its record", async function () {
       const b = await orderIdOf(await buyFor(P(100)), "BuyPlaced");
