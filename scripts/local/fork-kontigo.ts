@@ -660,6 +660,8 @@ const scenarios: Record<string, () => Promise<void>> = {
       integ.connect(operator).raiseDisputeFor.staticCall(o.id, 4321n, deadline, sig)
     );
     check(altered === "BadIntent()", `nor change the digits the wallet signed: ${altered}`);
+    const long = await errorOf(() => integ.connect(user).raiseDispute.staticCall(o.id, 104821n));
+    check(long === "InvalidTransferDigits()", `a full bank reference is refused: ${long}`);
     const unraised = await rpc("evm_snapshot");
     check(
       !!emitted(

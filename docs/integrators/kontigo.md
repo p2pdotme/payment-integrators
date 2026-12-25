@@ -74,8 +74,13 @@ with gas, where `redactTransId` is the last 4 digits of the bank transfer. An
 operator can only relay `raiseDisputeFor(orderId, redactTransId, deadline, signature)`
 with the wallet's signature over those digits. Its EIP-712 type is
 `RaiseDispute(uint256 orderId,uint256 redactTransId,uint256 deadline)`, in the same
-domain as the other two. A dispute lost on wrong details is final, so show the digits
-to the user before signing. The Diamond accepts a BUY dispute from 15 minutes to
+domain as the other two. Both calls revert with `InvalidTransferDigits` above 9999, so a
+wrong entry does not spend the order's only dispute. This does not keep a full bank
+reference private: calldata is public even if the transaction reverts. The client must
+check that it has exactly four digits, and nothing else, before signing or sending. The
+Diamond stores a number: `0042` is recorded as 42 and `0000` as 0, so always display it
+padded to four digits. The digits cannot be corrected, so show them to the user before
+signing. The Diamond accepts a BUY dispute from 15 minutes to
 24 hours after placement. The wallet or an operator can forward `appealDispute`,
 which carries no details.
 

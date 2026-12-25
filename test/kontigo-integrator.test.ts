@@ -1,6 +1,6 @@
 import { expect } from "chai";
 import { ethers, network } from "hardhat";
-import { time } from "@nomicfoundation/hardhat-network-helpers";
+import { takeSnapshot, time } from "@nomicfoundation/hardhat-network-helpers";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
 
 describe("KontigoRampIntegrator", function () {
@@ -464,6 +464,47 @@ describe("KontigoRampIntegrator", function () {
         expect(await diamond.buyDisputeStatus(b3)).to.equal(0);
       });
 
+      it("accepts any 4 digits, signed or direct, including leading zeros", async function () {
+        const unraised = await takeSnapshot();
+        for (const digits of [0n, 42n, 9_999n]) {
+          for (const relayed of [true, false]) {
+            const sig = await signDispute(b3, digits, deadline);
+            await (relayed
+              ? integ.connect(operator).raiseDisputeFor(b3, digits, deadline, sig)
+              : integ.connect(user).raiseDispute(b3, digits));
+            expect(await diamond.buyDisputeStatus(b3)).to.equal(1);
+            expect(await diamond.disputeRedactTransId(b3)).to.equal(digits);
+            await unraised.restore();
+          }
+        }
+      });
+
+      it("refuses more than 4 digits, signed or direct, and the only dispute is not spent", async function () {
+        for (const digits of [10_000n, 104_821n, ethers.MaxUint256]) {
+          const sig = await signDispute(b3, digits, deadline);
+          const bySomeoneElse = await signDispute(b3, digits, deadline, stranger);
+          await expect(
+            integ.connect(operator).raiseDisputeFor(b3, digits, deadline, sig)
+          ).to.be.revertedWithCustomError(integ, "InvalidTransferDigits");
+          await expect(
+            integ.connect(operator).raiseDisputeFor(b3, digits, deadline, bySomeoneElse)
+          ).to.be.revertedWithCustomError(integ, "BadIntent");
+          await expect(integ.connect(user).raiseDispute(b3, digits)).to.be.revertedWithCustomError(
+            integ,
+            "InvalidTransferDigits"
+          );
+          await expect(
+            integ.connect(stranger).raiseDispute(b3, digits)
+          ).to.be.revertedWithCustomError(integ, "NotAuthorized");
+        }
+        // The error must not repeat the reference.
+        expect(integ.interface.getError("InvalidTransferDigits").inputs).to.deep.equal([]);
+        expect(await diamond.buyDisputeStatus(b3)).to.equal(0);
+        const sig = await signDispute(b3, DIGITS, deadline);
+        await integ.connect(operator).raiseDisputeFor(b3, DIGITS, deadline, sig);
+        expect(await diamond.disputeRedactTransId(b3)).to.equal(DIGITS);
+      });
+
       it("refuses an expired signature, another relayer and an order from elsewhere", async function () {
         const sig = await signDispute(b3, DIGITS, deadline);
         await expect(
@@ -615,6 +656,7 @@ describe("KontigoRampIntegrator", function () {
       "error UnexpectedValidate()",
       "error BadIntent()",
       "error IntentExpired()",
+      "error InvalidTransferDigits()",
       "error ZeroFiatAmount()",
       "error OrderIdInUse(uint256)",
       "error OrderNotFinished(uint8)",

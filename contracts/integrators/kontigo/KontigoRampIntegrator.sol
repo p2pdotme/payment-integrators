@@ -113,6 +113,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     error ZeroFiatAmount();
     error RenounceDisabled();
     error InvalidEvidence();
+    /// @dev A dispute takes only the last 4 digits of the transfer, never the full reference.
+    error InvalidTransferDigits();
     error PauseRequired();
     error InvalidMarket();
     error FractionalCent();
@@ -384,7 +386,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
 
     /// @notice A wallet with gas may raise a dispute on its own order directly.
     /// @param  orderId The order.
-    /// @param  redactTransId Last 4 digits of the bank transfer.
+    /// @param  redactTransId Last 4 digits of the bank transfer, 9999 at most.
     function raiseDispute(uint256 orderId, uint256 redactTransId) external nonReentrant {
         address u = _disputeOwner(orderId);
         if (msg.sender != u) revert NotAuthorized();
@@ -407,7 +409,9 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         _raiseDispute(orderId, redactTransId, u);
     }
 
+    /// @dev The Diamond accepts any number, and neither it nor a second dispute can correct one.
     function _raiseDispute(uint256 orderId, uint256 redactTransId, address user) internal {
+        if (redactTransId > 9999) revert InvalidTransferDigits();
         _exec(user, abi.encodeCall(IOrderFlow.raiseDispute, (orderId, redactTransId)));
         emit DisputeForwarded(orderId, msg.sender, IOrderFlow.raiseDispute.selector);
     }
