@@ -28,6 +28,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     uint8 internal constant ST_PLACED = 0;
     uint8 internal constant ST_COMPLETED = 3;
     uint8 internal constant ST_CANCELLED = 4;
+    /// @dev Fixed words of the Diamond's order today: 13, the dispute's 4, then 8 more.
+    uint256 internal constant ORDER_WORDS = 25;
 
     /// @notice EIP-712 type of a placement the user signs (interface v1).
     bytes32 public constant INTENT_TYPEHASH =
@@ -604,23 +606,80 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
             revert ConfigUnreadable();
     }
 
+    /// @dev The amount of a completed BUY, once every term of the returned order matches. What
+    ///      this contract placed is not proof of what the Diamond returned, so both are compared.
+    ///      Whole words are compared, so an order with unexpected bits is refused.
     function _completedAmount(
         uint256 orderId,
         address wallet,
         bytes32 currency
     ) internal view returns (uint256) {
-        IOrderFlow.OrderView memory o = IOrderFlow(diamond).getOrdersById(orderId);
+        bytes memory call = abi.encodeCall(IOrderFlow.getOrdersById, (orderId));
+        bytes memory out = _read(diamond, call, (1 + ORDER_WORDS) * 32);
+        uint256 added = _wordsBeforeId(out);
         // The Diamond encodes BUY as 0. RampIntent uses 1 for the same direction.
         if (
-            o.id != orderId ||
-            o.status != ST_COMPLETED ||
-            o.orderType != 0 ||
-            o.user != userProxy(wallet) ||
-            o.recipientAddr != wallet ||
-            o.currency != currency ||
+            _word(out, 17 + added) != orderId ||
+            _word(out, 11) != ST_COMPLETED ||
+            _word(out, 12) != 0 ||
+            _word(out, 6) != uint160(userProxy(wallet)) ||
+            _word(out, 7) != uint160(wallet) ||
+            bytes32(_word(out, 22 + added)) != currency ||
             IB2BGateway(diamond).getOrderIntegrator(orderId) != address(this)
         ) revert ConfigUnreadable();
-        return o.amount;
+        return _word(out, 0);
+    }
+
+    /// @dev How many words a Diamond upgrade added between the order's type and its ID, for
+    ///      example in the dispute. The reply itself says so: its text and list fields follow the
+    ///      fixed words one after another, so the length of each gives the offset of the next,
+    ///      and the offsets of the last three sit at known distances from the ID and currency.
+    ///      Any reply where they do not fit in exactly one place is refused, never guessed.
+    function _wordsBeforeId(bytes memory out) internal pure returns (uint256 added) {
+        uint256 start;
+        assembly ("memory-safe") {
+            start := mload(add(out, 0x20))
+        }
+        uint256 pubkey = _word(out, 8);
+        uint256 encUpi = _fieldEnd(out, pubkey, 1);
+        uint256 userPubKey = _fieldEnd(out, encUpi, 1);
+        uint256 encMerchantUpi = _fieldEnd(out, userPubKey, 1);
+        uint256 accounts = _fieldEnd(out, encMerchantUpi, 1);
+        _fieldEnd(out, accounts, 32);
+        if (start != 32 || pubkey < ORDER_WORDS * 32 || _word(out, 9) != encUpi)
+            revert ConfigUnreadable();
+        uint256 places;
+        for (uint256 i = 0; i <= pubkey / 32 - ORDER_WORDS; i++) {
+            if (
+                _word(out, 18 + i) == userPubKey &&
+                _word(out, 19 + i) == encMerchantUpi &&
+                _word(out, 21 + i) == accounts
+            ) {
+                added = i;
+                places++;
+            }
+        }
+        if (places != 1) revert ConfigUnreadable();
+    }
+
+    /// @dev Where the text or list at `offset` ends, given the bytes each element takes.
+    function _fieldEnd(
+        bytes memory out,
+        uint256 offset,
+        uint256 size
+    ) internal pure returns (uint256 end) {
+        uint256 length = _word(out, offset / 32);
+        if (offset % 32 != 0 || length > out.length) revert ConfigUnreadable();
+        end = offset + 32 + ((length * size + 31) / 32) * 32;
+        if (end > out.length - 32) revert ConfigUnreadable();
+    }
+
+    /// @dev Word `i` of the order. The first word of the reply is the offset of the order.
+    function _word(bytes memory out, uint256 i) internal pure returns (uint256 value) {
+        if (i >= out.length / 32 - 1) revert ConfigUnreadable();
+        assembly ("memory-safe") {
+            value := mload(add(add(out, 0x40), mul(i, 0x20)))
+        }
     }
 
     /// @dev A receipt reference prevents reuse. The contract cannot read transaction logs.

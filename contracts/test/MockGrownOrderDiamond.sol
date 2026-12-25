@@ -7,13 +7,33 @@ import { IOrderFlow } from "../interfaces/IOrderFlow.sol";
 ///      inside the order, so every later word of `getOrdersById` moves. Install this code over
 ///      a mock Diamond, with `previous` holding that mock's code.
 contract MockGrownOrderDiamond {
+    struct Reply {
+        bool isSet;
+        bytes data;
+    }
+    /// @dev Away from the storage of the mock Diamond this code runs over.
+    bytes32 private constant REPLIES = keccak256("MockGrownOrderDiamond.replies");
     address private immutable previous;
 
     constructor(address previous_) {
         previous = previous_;
     }
 
+    /// @dev Answer `getOrdersById(orderId)` with exactly these bytes from now on.
+    function setOrderReply(uint256 orderId, bytes calldata data) external {
+        _replies()[orderId] = Reply(true, data);
+    }
+
     fallback() external {
+        if (msg.sig == IOrderFlow.getOrdersById.selector) {
+            Reply memory reply = _replies()[abi.decode(msg.data[4:], (uint256))];
+            bytes memory data = reply.data;
+            if (reply.isSet) {
+                assembly ("memory-safe") {
+                    return(add(data, 0x20), mload(data))
+                }
+            }
+        }
         (bool ok, bytes memory out) = previous.delegatecall(msg.data);
         if (ok && msg.sig == IOrderFlow.getOrdersById.selector) out = _grow(out);
         assembly ("memory-safe") {
@@ -24,6 +44,13 @@ contract MockGrownOrderDiamond {
             default {
                 return(add(out, 0x20), mload(out))
             }
+        }
+    }
+
+    function _replies() private pure returns (mapping(uint256 => Reply) storage replies) {
+        bytes32 slot = REPLIES;
+        assembly {
+            replies.slot := slot
         }
     }
 

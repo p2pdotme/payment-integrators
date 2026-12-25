@@ -73,6 +73,10 @@ contract MockKontigoDiamond is MockDiamond {
         orders[id].user = user;
     }
 
+    function setReportedIntegrator(uint256 id, address integrator) external {
+        orders[id].integrator = integrator;
+    }
+
     function setReportedRecipient(uint256 id, address recipient) external {
         orders[id].recipientAddr = recipient;
     }

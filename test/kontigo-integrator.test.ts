@@ -615,7 +615,6 @@ describe("KontigoRampIntegrator", function () {
       "error UnexpectedValidate()",
       "error BadIntent()",
       "error IntentExpired()",
-
       "error ZeroFiatAmount()",
       "error OrderIdInUse(uint256)",
       "error OrderNotFinished(uint8)",
@@ -2021,6 +2020,31 @@ describe("KontigoRampIntegrator", function () {
       expect(await integ.inFlightBuys(user.address)).to.equal(0n);
     });
 
+    it("still pays a diverted order and closes a review and an amount mismatch", async function () {
+      await integ.setVerified([stranger.address], true);
+      const diverted = await orderIdOf(await buyFor(P(5)), "BuyPlaced");
+      const delivered = await orderIdOf(await buyFor(P(5), stranger), "BuyPlaced");
+      await diamond.setUsdcThroughIntegrator(true);
+      const lost = await diamond.completeWithReport(diverted, U(5), 0n, true);
+      await diamond.setUsdcThroughIntegrator(false);
+      const paid = await diamond.completeWithReport(delivered, U(5), U(5), false);
+      await expect(integ.reconcile(delivered)).to.emit(integ, "BuyRouteReview");
+      await integ.recoverMisroutedBuy(diverted, 0n, lost.hash, 0);
+      await expect(integ.resolveDeliveredBuy(delivered, U(5), paid.hash, 0)).to.emit(
+        integ,
+        "BuyDeliveryReviewed"
+      );
+      expect([await bal(user.address), await bal(stranger.address)]).to.deep.equal([U(5), U(5)]);
+
+      await integ.setPaused(false);
+      const wrong = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
+      const tx = await diamond.completeWithReport(wrong, U(10) + 1n, U(10), true);
+      await expect(integ.resolveAmountMismatch(wrong, U(10), tx.hash, 0))
+        .to.emit(integ, "BuyAmountReviewed")
+        .withArgs(wrong, user.address, U(10), U(10) + 1n, tx.hash, 0);
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+    });
+
     it("changes nothing if the order cannot be read at all", async function () {
       const id = await orderIdOf(await buyFor(P(10)), "BuyPlaced");
       await network.provider.send("hardhat_setCode", [diamondAddr, "0x"]);
@@ -2028,6 +2052,260 @@ describe("KontigoRampIntegrator", function () {
         await expect(call).to.be.revertedWithCustomError(integ, "ConfigUnreadable");
       }
       expect(await integ.inFlightBuys(user.address)).to.equal(1n);
+    });
+  });
+
+  describe("a manual review identifies the order the Diamond returns", function () {
+    type Field = [type: string, value: any];
+    const coder = ethers.AbiCoder.defaultAbiCoder();
+    const encode = (fields: Field[]) =>
+      coder.encode([`tuple(${fields.map((f) => f[0])})`], [fields.map((f) => f[1])]);
+    /** Position of each member of the order. The dispute is one member of four words. */
+    const AT = { user: 6, recipient: 7, status: 11, type: 12, dispute: 13, id: 14, account: 17 };
+    const [CURRENCY, CIRCLE, END] = [19, 21, 22];
+
+    const insert =
+      (at: number, ...added: Field[]) =>
+      (fields: Field[]) =>
+        encode([...fields.slice(0, at), ...added, ...fields.slice(at)]);
+    const set = (at: number, value: any) => (fields: Field[]) =>
+      fields.map((f, i): Field => (i === at ? [f[0], value] : f));
+    /** The dispute with more members at its end. */
+    const grow =
+      (...added: Field[]) =>
+      (fields: Field[]) =>
+        fields.map(
+          ([type, value], i): Field =>
+            i === AT.dispute
+              ? [
+                  `${type.slice(0, -1)},${added.map((a) => a[0])})`,
+                  [...value, ...added.map((a) => a[1])],
+                ]
+              : [type, value]
+        );
+    /** Changes one 32-byte word of the reply. Word 0 is the offset, so member words start at 1. */
+    const patch = (word: number, value: bigint) => (reply: string) =>
+      ethers.concat([
+        ethers.dataSlice(reply, 0, 32 * word),
+        ethers.toBeHex(value, 32),
+        ethers.dataSlice(reply, 32 * (word + 1)),
+      ]);
+    const wordOf = (reply: string, word: number) =>
+      BigInt(ethers.dataSlice(reply, 32 * word, 32 * (word + 1)));
+
+    let upgraded: any;
+    let ids: Record<"diverted" | "delivered" | "mismatched", bigint>;
+    let hashes: string[];
+    let fieldsOf: Map<bigint, Field[]>;
+
+    beforeEach(async function () {
+      const wallets = [user, stranger, merchant];
+      await integ.setVerified(
+        wallets.map((w) => w.address),
+        true
+      );
+      const placed: bigint[] = [];
+      for (const [i, amount] of [5, 5, 10].entries())
+        placed.push(await orderIdOf(await buyFor(P(amount), wallets[i]), "BuyPlaced"));
+      const [diverted, delivered, mismatched] = placed;
+      ids = { diverted, delivered, mismatched };
+      const wrong = await diamond.completeWithReport(mismatched, U(10) + 1n, U(10), true);
+      await diamond.setUsdcThroughIntegrator(true);
+      const lost = await diamond.completeWithReport(diverted, U(5), 0n, true);
+      await diamond.setUsdcThroughIntegrator(false);
+      const paid = await diamond.completeWithReport(delivered, U(5), U(5), false);
+      await integ.reconcile(delivered);
+      hashes = [lost.hash, paid.hash, wrong.hash];
+
+      // The real reply of each order, with text and accounts as a live order has.
+      fieldsOf = new Map();
+      const types = diamond.interface.getFunction("getOrdersById").outputs[0].components;
+      for (const id of [diverted, delivered, mismatched]) {
+        const order = [...(await diamond.getOrdersById(id))];
+        order[9] = "encrypted payment details";
+        order[15] = "cd".repeat(64);
+        order[16] = "encrypted merchant details";
+        order[18] = [11n, 12n, 13n];
+        fieldsOf.set(
+          id,
+          order.map(
+            (value, i): Field => [types[i].format("sighash"), i === 13 ? [...value] : value]
+          )
+        );
+      }
+
+      const previous = ethers.dataSlice(ethers.id("kontigo:previous-diamond"), 12);
+      const code = await ethers.provider.getCode(diamondAddr);
+      await network.provider.send("hardhat_setCode", [previous, code]);
+      const mock = await (
+        await ethers.getContractFactory("MockGrownOrderDiamond")
+      ).deploy(previous);
+      const grown = await ethers.provider.getCode(await mock.getAddress());
+      await network.provider.send("hardhat_setCode", [diamondAddr, grown]);
+      upgraded = await ethers.getContractAt("MockGrownOrderDiamond", diamondAddr);
+    });
+
+    async function answer(reply: (fields: Field[], id: bigint) => string) {
+      for (const [id, fields] of fieldsOf) await upgraded.setOrderReply(id, reply(fields, id));
+    }
+    const recover = () => integ.recoverMisroutedBuy(ids.diverted, 0n, hashes[0], 0);
+    const resolve = () => integ.resolveDeliveredBuy(ids.delivered, U(5), hashes[1], 0);
+    const correct = () => integ.resolveAmountMismatch(ids.mismatched, U(10), hashes[2], 0);
+
+    async function worksOnce() {
+      await expect(recover())
+        .to.emit(integ, "BuyShortfallPaid")
+        .withArgs(ids.diverted, user.address, U(5), 0n, hashes[0], 0);
+      await expect(resolve())
+        .to.emit(integ, "BuyDeliveryReviewed")
+        .withArgs(ids.delivered, stranger.address, U(5), hashes[1], 0);
+      await expect(correct())
+        .to.emit(integ, "BuyAmountReviewed")
+        .withArgs(ids.mismatched, merchant.address, U(10), U(10) + 1n, hashes[2], 0);
+      const paid = [user, stranger, merchant].map((w) => bal(w.address));
+      expect(await Promise.all(paid)).to.deep.equal([U(5), U(5), U(10)]);
+      expect(await integ.inFlightBuys(merchant.address)).to.equal(0n);
+      for (const again of [recover, resolve, correct])
+        await expect(again()).to.be.revertedWithCustomError(integ, "UnknownOrder");
+    }
+    async function refusesAll() {
+      for (const call of [recover, resolve, correct])
+        await expect(call()).to.be.revertedWithCustomError(integ, "ConfigUnreadable");
+      expect(await bal(user.address)).to.equal(0n);
+      expect(await integ.inFlightBuys(merchant.address)).to.equal(1n);
+    }
+
+    const word = (value: bigint): Field => ["uint256", value];
+    const SUPPORTED: [string, (fields: Field[]) => string][] = [
+      ["today's layout", encode],
+      ["one more field in the dispute", (f) => encode(grow(word(7n))(f))],
+      [
+        "three more fields in the dispute",
+        (f) => encode(grow(word(1n), ["bool", true], ["address", diamondAddr])(f)),
+      ],
+      ["a fixed-size field between the dispute and the ID", insert(AT.id, word(7n))],
+      ["a fixed-size field at the end of the order", insert(END, word(7n))],
+      ["a text field at the end of the order", insert(END, ["string", "x".repeat(40)])],
+      ["both the dispute and the order grown", (f) => insert(END, word(7n))(grow(word(7n))(f))],
+    ];
+    for (const [name, layout] of SUPPORTED) {
+      it(`works with ${name}`, async function () {
+        await answer(layout);
+        await worksOnce();
+      });
+
+      it(`refuses another order, state, type, wallet or currency with ${name}`, async function () {
+        for (const [at, value] of [
+          [AT.id, 999n],
+          [AT.id, 0n],
+          [AT.status, 2],
+          [AT.status, 4],
+          [AT.type, 1],
+          [AT.type, 2],
+          [AT.user, stranger.address],
+          [AT.recipient, operator.address],
+          [CURRENCY, ethers.encodeBytes32String("BRL")],
+          [CURRENCY, ZERO32],
+        ] as const) {
+          await answer((fields) => layout(set(at, value)(fields)));
+          await refusesAll();
+        }
+        await answer(layout);
+        await worksOnce();
+      });
+    }
+
+    it("refuses an order the Diamond attributes to another integrator", async function () {
+      for (const id of fieldsOf.keys()) await diamond.setReportedIntegrator(id, operator.address);
+      await answer(encode);
+      await refusesAll();
+    });
+
+    const UNKNOWN: [string, (fields: Field[]) => string][] = [
+      ["a text field in the dispute", (f) => encode(grow(["string", "note"])(f))],
+      [
+        "a text field in the dispute among other new fields",
+        (f) => insert(END, word(1n), word(2n), word(3n), word(4n))(grow(["string", "note"])(f)),
+      ],
+      ["a field before the user", insert(AT.user, word(3n))],
+      ["a field before the status", insert(AT.status, word(3n))],
+      ["a field right after the ID", insert(AT.id + 1, word(7n))],
+      ["a field among the account fields", insert(AT.account, word(7n))],
+      ["a field right before the currency", insert(CURRENCY, word(7n))],
+      ["a text field before the ID", insert(AT.id, ["string", "note"])],
+      [
+        "the two account fields swapped",
+        (f) => encode([...f.slice(0, 17), f[18], f[17], ...f.slice(19)]),
+      ],
+      ["one field fewer", (f) => encode(f.filter((_, i) => i !== AT.account))],
+    ];
+    const MALFORMED: [string, (reply: string) => string][] = [
+      ["an empty reply", () => "0x"],
+      ["a reply of zeroes", (r) => ethers.zeroPadBytes("0x", ethers.dataLength(r))],
+      ["only the fixed part", (r) => ethers.dataSlice(r, 0, 26 * 32)],
+      ["a reply cut in the accounts", (r) => ethers.dataSlice(r, 0, ethers.dataLength(r) - 32)],
+      ["another offset for the order", patch(0, 64n)],
+      ["an unaligned first text field", (r) => patch(9, wordOf(r, 9) + 1n)(r)],
+      ["a first text field inside the fixed part", patch(9, 24n * 32n)],
+      ["a first text field past the end", patch(9, 1n << 200n)],
+      ["a second text field elsewhere", (r) => patch(10, wordOf(r, 10) + 32n)(r)],
+      ["another offset for the user's key", (r) => patch(19, wordOf(r, 19) + 32n)(r)],
+      ["another offset for the merchant's details", (r) => patch(20, wordOf(r, 20) + 32n)(r)],
+      ["another offset for the accounts", (r) => patch(22, wordOf(r, 22) + 32n)(r)],
+      [
+        "every text and list field unaligned",
+        (r) =>
+          [9, 10, 19, 20, 22].reduce(
+            (x, at) => patch(at, wordOf(x, at) + 1n)(x),
+            ethers.concat([r, ZERO32])
+          ),
+      ],
+      [
+        "a text length that overflows",
+        (r) => patch(1 + Number(wordOf(r, 9) / 32n), ethers.MaxUint256)(r),
+      ],
+      [
+        "an account count that overflows",
+        (r) => patch(1 + Number(wordOf(r, 22) / 32n), 1n << 251n)(r),
+      ],
+      ["extra bits in the user", (r) => patch(7, wordOf(r, 7) | (1n << 200n))(r)],
+      ["extra bits in the recipient", (r) => patch(8, wordOf(r, 8) | (1n << 200n))(r)],
+      ["extra bits in the status", (r) => patch(12, 256n + 3n)(r)],
+      ["extra bits in the type", (r) => patch(13, 256n)(r)],
+    ];
+    for (const [name, reply] of [
+      ...UNKNOWN,
+      ...MALFORMED.map(([name, change]): [string, (f: Field[]) => string] => [
+        name,
+        (f) => change(encode(f)),
+      ]),
+    ]) {
+      it(`refuses ${name}`, async function () {
+        await answer(reply);
+        await refusesAll();
+        await answer(encode);
+        await worksOnce();
+      });
+    }
+
+    it("refuses a reply whose fields fit in two places, even if one of them has the right order", async function () {
+      await answer((fields, id) => {
+        // The order is another one. Its circle and seven new words at the end imitate the end of
+        // the expected order: ID, three offsets and currency.
+        const decoy = insert(
+          END,
+          ...Array.from({ length: 7 }, (_, i) => word(i === 4 ? BigInt(VEN) : 0n))
+        );
+        let reply = decoy(set(CIRCLE, id)(set(AT.id, 999n)(fields)));
+        for (const [from, to] of [
+          [19, 26],
+          [20, 27],
+          [22, 29],
+        ])
+          reply = patch(to, wordOf(reply, from))(reply);
+        return reply;
+      });
+      await refusesAll();
     });
   });
 

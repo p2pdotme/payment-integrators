@@ -79,9 +79,28 @@ to the user before signing. The Diamond accepts a BUY dispute from 15 minutes to
 24 hours after placement. The wallet or an operator can forward `appealDispute`,
 which carries no details.
 
-Cancellation, reconciliation, disputes and `releaseFinishedOrder` read only the
-order's amount, user, recipient and status, by position. They keep working if a
-Diamond upgrade adds a field after those, for example in the dispute.
+### Diamond upgrades
+
+Cancellation, reconciliation, disputes and `releaseFinishedOrder` read only the order's
+amount, user, recipient and status, by position. They keep working if a Diamond upgrade
+adds a field after those, for example in the dispute.
+
+The manual review functions (`recoverMisroutedBuy`, `resolveDeliveredBuy` and
+`resolveAmountMismatch`) also compare the ID, type and currency that `getOrdersById`
+returns. The ID and currency come after the dispute, so the contract takes their position
+from the offsets and lengths in the reply. It works after an upgrade that:
+
+- adds fixed-size fields at the end of the dispute, or between the dispute and the ID;
+- adds fields of any type at the end of the order.
+
+With any other layout, or a short or inconsistent reply, they revert with
+`ConfigUnreadable` and change nothing. That includes a text or list field in the dispute,
+a new field between the ID and the currency, and a removed field.
+
+This relies on P2P.me never inserting, removing or reordering anything in the first 13
+words of the order, up to its type. A new field placed right before the type and equal to
+zero would read as a BUY, and the reply alone cannot reveal it. Other changes need a
+separate getter that leaves the reply of `getOrdersById` as it is.
 
 ## Limits and recovery
 
@@ -127,11 +146,11 @@ the most USDC that could belong to the order. It is not evidence that the order
 settled in the integrator. Keep the deposit in manual review until the actual
 USDC transfers have been matched with P2P.me.
 
-| Checked by the contract                                                                                                         | Verified off-chain by the Safe                                                 |
-| ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| The Diamond reports the order as a completed BUY from this integrator, with the original proxy, wallet, currency and amount[^1] | The finalized receipt contains the USDC transfer, with its token and recipient |
-| The caller is the owner, and the order and receipt reference have not been resolved before                                      | The transfer belongs to this order and not to another one                      |
-| A payment goes only to the original wallet, within the signed amount and the review limit                                       | Every amount already credited to the wallet, including parallel reimbursements |
+| Checked by the contract                                                                                                             | Verified off-chain by the Safe                                                 |
+| ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| The Diamond reports that order ID as a completed BUY from this integrator, with the original proxy, wallet, currency and amount[^1] | The finalized receipt contains the USDC transfer, with its token and recipient |
+| The caller is the owner, and the order and receipt reference have not been resolved before                                          | The transfer belongs to this order and not to another one                      |
+| A payment goes only to the original wallet, within the signed amount and the review limit                                           | Every amount already credited to the wallet, including parallel reimbursements |
 
 [^1]: For an incorrect reported amount, the contract requires the difference instead.
 
