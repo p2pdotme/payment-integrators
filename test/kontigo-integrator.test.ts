@@ -2097,6 +2097,50 @@ describe("KontigoRampIntegrator", function () {
       });
     }
 
+    it("records a cancellation once, even if the owner releases the order before reconcile", async function () {
+      await diamond.simulateOrderCancelledNoCallback(id);
+      await expect(integ.releaseFinishedOrder(id))
+        .to.emit(integ, "BuySlotReleased")
+        .withArgs(id, user.address, 4)
+        .and.to.emit(integ, "BuyCancelled")
+        .withArgs(id, user.address);
+      await expect(integ.reconcile(id)).not.to.emit(integ, "BuyCancelled");
+      // The Diamond's own callback arriving afterwards does not record it again.
+      await network.provider.send("hardhat_setBalance", [diamondAddr, "0xde0b6b3a7640000"]);
+      const callback = await ethers.getImpersonatedSigner(diamondAddr);
+      await expect(integ.connect(callback).onOrderCancel(id))
+        .to.emit(integ, "LateCallback")
+        .withArgs(id, false);
+      await network.provider.send("hardhat_stopImpersonatingAccount", [diamondAddr]);
+      const recorded = await integ.queryFilter(integ.filters.BuyCancelled(id));
+      expect(recorded.length).to.equal(1);
+      // Completed later by an admin: still recorded once, as a recovered order.
+      await diamond.simulateOrderCompleteNoCallback(id);
+      await expect(integ.reconcile(id))
+        .to.emit(integ, "BuyCompletionObserved")
+        .withArgs(id, user.address, placedDay, U(250), true);
+    });
+
+    for (const how of ["the callback", "reconcile"]) {
+      it(`has nothing left to release or record after ${how}`, async function () {
+        if (how === "reconcile") {
+          await diamond.simulateOrderCancelledNoCallback(id);
+          await integ.reconcile(id);
+        } else await diamond.simulateOrderCancelled(id);
+        await expect(integ.releaseFinishedOrder(id)).to.be.revertedWithCustomError(
+          integ,
+          "UnknownOrder"
+        );
+        const recorded = await integ.queryFilter(integ.filters.BuyCancelled(id));
+        expect(recorded.length).to.equal(1);
+      });
+    }
+
+    it("does not report a completed order as cancelled", async function () {
+      await diamond.simulateOrderCompleteNoCallback(id);
+      await expect(integ.releaseFinishedOrder(id)).not.to.emit(integ, "BuyCancelled");
+    });
+
     it("refuses an unknown order and any order that has not finished", async function () {
       await expect(integ.releaseFinishedOrder(999n)).to.be.revertedWithCustomError(
         integ,

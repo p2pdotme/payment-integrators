@@ -165,7 +165,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         uint256 transferLogIndex
     );
     event CancelRequested(uint256 indexed orderId, address indexed by);
-    /// @notice The order was recorded as cancelled and its slot released, by callback or reconcile.
+    /// @notice The order was recorded as cancelled and its slot released. Emitted once per order,
+    ///         by the callback, by reconcile or by the owner's release.
     event BuyCancelled(uint256 indexed orderId, address indexed user);
     /// @notice The owner freed the wallet's slot. No USDC moved and the order's record stays.
     event BuySlotReleased(uint256 indexed orderId, address indexed user, uint8 status);
@@ -563,6 +564,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         order.released = true;
         delete inFlightBuys[order.user];
         emit BuySlotReleased(orderId, order.user, status);
+        // A released order skips `reconcile` and the callback, so its cancellation is recorded here.
+        if (status == ST_CANCELLED) emit BuyCancelled(orderId, order.user);
     }
 
     /// @notice Close a route review once, after the owner verifies full delivery to the wallet.

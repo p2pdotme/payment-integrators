@@ -148,7 +148,8 @@ against the day of placement, indexed by `floor(block.timestamp / 86400)`.
   deposits for everyone until the next UTC day. The Safe can raise that cap with
   `setCaps`, up to the immutable global ceiling. Choose the ceiling with that in mind.
 - `BuyCancelled` reports each recorded cancellation once, whether it came from the
-  callback or from `reconcile`. It does not mean the order is final.
+  callback, from `reconcile` or from `releaseFinishedOrder`. It does not mean the order
+  is final.
 - After cancellation, `recs` returns zeroes. Track the original order ID in the
   backend. A later completion validates the original proxy, recipient and amount
   without charging the limit again or clearing a newer deposit. The limits
