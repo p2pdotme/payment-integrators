@@ -2855,6 +2855,27 @@ describe("KontigoRampIntegrator", function () {
       expect(await bal(integAddr)).to.equal(1n);
     });
 
+    it("lets dust after a missed callback open a review, never move more than the dust or hold the slot", async function () {
+      const id = await place();
+      const tx = await deliverSilently(id);
+      await usdc.connect(merchant).mint(integAddr, 1n);
+      await expect(integ.connect(merchant).reconcile(id)).to.emit(integ, "BuyRouteReview");
+      expect(await reviewOf(id)).to.deep.equal(open(user, U(5), 1n));
+      expect(await integ.inFlightBuys(user.address)).to.equal(0n);
+      await integ.setPaused(true);
+      await expect(integ.recoverMisroutedBuy(id, 0n, tx.hash, 0)).to.be.revertedWithCustomError(
+        integ,
+        "InvalidEvidence"
+      );
+      // More dust later does not raise the limit or replace the evidence.
+      await usdc.mint(integAddr, U(5));
+      await integ.reconcile(id);
+      expect(await reviewOf(id)).to.deep.equal(open(user, U(5), 1n));
+      await integ.resolveDeliveredBuy(id, U(5), tx.hash, 0);
+      expect(await bal(user.address)).to.equal(U(5));
+      expect(await bal(integAddr)).to.equal(U(5) + 1n);
+    });
+
     it("closes the review of a direct delivery whose route could not be read", async function () {
       const id = await place();
       await diamond.setConfigReadable(false);

@@ -41,10 +41,15 @@ are pending.
 3. The wallet's canonical `UserProxy` is the order user. The Diamond must call
    `validateOrder` during placement. It checks the wallet, amount and currency, and
    P2P.me's user blacklist for both the original wallet and its proxy. The contract
-   asks the Diamond for its ReputationManager at every placement. It reverts with
-   `Blacklisted(address)` if either is flagged, and with `ConfigUnreadable` if there is
-   no ReputationManager or it does not answer. The contract
+   asks the Diamond for its ReputationManager at every placement. It refuses the order
+   with `Blacklisted(address)` if either is flagged, and with `ConfigUnreadable` if there
+   is no ReputationManager or it does not answer. The contract
    fixes `recipientAddr` to the signing wallet.
+   These refusals happen inside the call the proxy makes to the Diamond, so
+   `placeBuyFor` reverts with the proxy's `CallFailed(bytes reason)` and the error is
+   ABI-encoded in `reason`. The Diamond's own errors arrive the same way, here and in
+   payment notices, cancellations, disputes and appeals. Decode `reason` before
+   classifying a failure.
 4. After the merchant accepts, the user transfers the exact amount through
    their bank. The wallet can call `markPaid(orderId)` directly with gas.
    An operator can relay `markPaidFor(orderId, deadline, signature)`
@@ -52,7 +57,8 @@ are pending.
    `MarkPaid(uint256 orderId,uint256 deadline)`, with the same
    `KontigoRampIntegrator` domain, version `1`, chain and verifying contract.
    Each order ID can be placed once and marked paid once. The Diamond enforces
-   order state. The operator pays gas. The placement signature cannot authorize
+   order state. Kontigo covers gas and its operator relays the user's signed actions.
+   The placement signature cannot authorize
    this step. Test the separate authorization across all clients before launch.
 5. The merchant confirms receipt. The Diamond should deliver USDC to the wallet
    and call `onOrderComplete`. Verify the actual USDC transfer on-chain against
@@ -226,7 +232,9 @@ reference and rejects its reuse on every path below. It does not validate it.
 
 `reconcile` sends an order to review when USDC reached the integrator after its
 placement and a balance remains, even if that USDC belongs to another order or is
-an unsolicited transfer. The contract cannot tell these apart. USDC that was
+an unsolicited transfer. The contract cannot tell these apart, so anyone can cause a
+review by sending it USDC after a missed callback. That moves no funds and does not hold
+the wallet's slot, and the Safe closes it with `resolveDeliveredBuy`. USDC that was
 already there at placement does not open a review by itself. There is no general withdrawal function, so USDC that
 matches no verified shortfall stays in the integrator.
 
