@@ -567,6 +567,25 @@ const scenarios: Record<string, () => Promise<void>> = {
     check((await attempt()) === null, "the owner lifted it and the wallet can deposit again");
   },
 
+  async "cancelled-intent"() {
+    const user = await wallet("a");
+    const { params, signed } = await intent(user, AMOUNT, 906n);
+    const attempt = () =>
+      errorOf(() => integ.connect(operator).placeBuyFor.staticCall(params, signed));
+    check((await attempt()) === null, "the signed deposit can be placed");
+    await (await integ.connect(operator).cancelIntent(906n)).wait();
+    check((await attempt()) === null, "an operator cannot cancel the wallet's nonce");
+    const rc = await (await integ.connect(user).cancelIntent(906n)).wait();
+    check(!!emitted(rc, "NonceCancelled"), "the wallet cancelled it");
+    const refused = await attempt();
+    check(refused === "IntentCancelled()", `the operator can no longer place it: ${refused}`);
+    check(!(await integ.nonceUsed(user.address, 906n)), "and it does not read as a placement");
+    const o = await place(user);
+    const late = await errorOf(() => integ.connect(user).cancelIntent.staticCall(nonce - 1n));
+    check(late === "IntentUsed()", `a nonce that placed an order cannot be cancelled: ${late}`);
+    check((await status(o)) === "PLACED", "and that order stays open");
+  },
+
   async "threshold-raised-while-open"() {
     const o = await place(await wallet("a"));
     await setThreshold(U("10"));

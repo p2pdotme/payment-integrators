@@ -105,6 +105,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     error BadIntent();
     error IntentExpired();
     error IntentUsed();
+    /// @dev The wallet cancelled this nonce before any placement used it.
+    error IntentCancelled();
     error UnknownOrder();
     error OrderNotFinished(uint8 status);
     error CapAboveCeiling();
@@ -126,6 +128,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         uint256 usdcAmount,
         uint256 circleId
     );
+    /// @notice The wallet cancelled a signed placement. No order was opened with this nonce.
+    event NonceCancelled(address indexed user, uint256 indexed nonce);
     event BuyPaidMarked(uint256 indexed orderId, address indexed by);
     /// @notice The Diamond reported completion. Actual wallet credit must be verified separately.
     event BuyCompletionObserved(
@@ -224,7 +228,10 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
     /// @dev Accounted to the UTC placement day (Unix time divided by 86400).
     mapping(address => mapping(uint256 => uint256)) public spentOf;
     mapping(uint256 => uint256) public globalSpentOf;
+    /// @notice True only once a placement used the nonce, so it is evidence of an order.
     mapping(address => mapping(uint256 => bool)) public nonceUsed;
+    /// @notice True only if the wallet cancelled the nonce, so no order can ever use it.
+    mapping(address => mapping(uint256 => bool)) public nonceCancelled;
     bytes32 private _placing;
 
     modifier onlyOperator() {
@@ -321,6 +328,16 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         spentOf[user][day] += p.usdcAmount;
         globalSpentOf[day] += p.usdcAmount;
         emit BuyPlaced(orderId, user, p.usdcAmount, p.circleId);
+    }
+
+    /// @notice Cancel your own signed placement before it is used. Open orders are not affected.
+    /// @dev Only the wallet itself, by calling, also while deposits are paused. A signature has
+    ///      no maximum age: until its deadline this is the wallet's only way to stop it.
+    /// @param  nonce The nonce of the RampIntent the caller signed.
+    function cancelIntent(uint256 nonce) external {
+        _requireUnusedNonce(msg.sender, nonce);
+        nonceCancelled[msg.sender][nonce] = true;
+        emit NonceCancelled(msg.sender, nonce);
     }
 
     /// @notice A wallet with gas may report its own payment directly.
@@ -863,7 +880,7 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
 
     function _useIntent(Signed calldata s, PlaceParams calldata p) internal {
         if (block.timestamp > s.deadline) revert IntentExpired();
-        if (nonceUsed[s.user][s.nonce]) revert IntentUsed();
+        _requireUnusedNonce(s.user, s.nonce);
         nonceUsed[s.user][s.nonce] = true;
         bytes32 digest = intentDigest(s.user, KIND_BUY, p, s.nonce, s.deadline);
         if (!_isSignedBy(s.user, digest, s.sig)) revert BadIntent();
@@ -872,6 +889,11 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
         // the live price gives, and every Kontigo order carries the exact amount quoted.
         if (p.fiatAmountLimit == 0) revert ZeroFiatAmount();
         if (p.currency == "VEN" && p.fiatAmountLimit % 10_000 != 0) revert FractionalCent();
+    }
+
+    function _requireUnusedNonce(address wallet, uint256 nonce) internal view {
+        if (nonceUsed[wallet][nonce]) revert IntentUsed();
+        if (nonceCancelled[wallet][nonce]) revert IntentCancelled();
     }
 
     /// @dev `message` is the EIP-712 struct hash the wallet signed, valid until `deadline`.

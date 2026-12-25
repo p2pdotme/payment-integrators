@@ -25,6 +25,9 @@ are pending.
    `1`, kind `1`, with a single-use nonce and a deadline. The existing client sets
    the reserved `payoutCommit` field to zero. Kontigo performs its own KYC
    and fraud checks.
+   The contract accepts the signature until its deadline and does not limit how far
+   away that is, so the client must sign short deadlines. The wallet can stop a signature
+   earlier: see [Cancel a signed deposit](#cancel-a-signed-deposit).
    For every signature below, the contract accepts the wallet's own key first and
    then ERC-1271. A wallet with an EIP-7702 delegation can therefore keep signing
    with its key, even if its delegate does not implement ERC-1271.
@@ -106,6 +109,28 @@ This relies on P2P.me never inserting, removing or reordering anything in the fi
 words of the order, up to its type. A new field placed right before the type and equal to
 zero would read as a BUY, and the reply alone cannot reveal it. Other changes need a
 separate getter that leaves the reply of `getOrdersById` as it is.
+
+## Cancel a signed deposit
+
+Until an order uses the nonce of a signed `RampIntent`, its wallet can call
+`cancelIntent(nonce)`. Placement then reverts with `IntentCancelled`, for good, and
+`NonceCancelled(user, nonce)` is emitted once.
+
+- Only the wallet can cancel its own nonces, by making the call itself. There is no
+  signed or relayed version, and no operator, verifier or owner can do it for a user.
+  It also works while deposits are paused and for a suspended or unverified wallet.
+- It opens or closes no order and changes no limit. To cancel an open order, use
+  `cancel(orderId)`.
+- `nonceUsed(user, nonce)` is true only after a placement, so it remains evidence that an
+  order exists. A cancelled nonce reads false there and true in
+  `nonceCancelled(user, nonce)`. Read both before classifying an unknown placement.
+- If the placement is mined first, `cancelIntent` reverts with `IntentUsed` and the order
+  stays open. If the cancellation is mined first, the placement reverts. A cancellation
+  that has not been mined protects nothing.
+- A wallet without ETH needs someone else to pay for gas while it remains the caller: a
+  sponsored call through its EIP-7702 delegate or its smart account. The client has to
+  build and send that call. A relayer that calls `cancelIntent` itself only cancels its
+  own nonce.
 
 ## Limits and recovery
 

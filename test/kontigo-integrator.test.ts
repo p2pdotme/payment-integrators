@@ -603,6 +603,7 @@ describe("KontigoRampIntegrator", function () {
     const SIGNED = "(address,uint256,uint256,bytes)";
     const METHODS = [
       `function placeBuyFor(${PLACE_PARAMS},${SIGNED}) returns (uint256)`,
+      "function cancelIntent(uint256)",
       "function markPaid(uint256)",
       "function markPaidFor(uint256,uint256,bytes)",
       "function setSuspended(address,bool)",
@@ -624,11 +625,13 @@ describe("KontigoRampIntegrator", function () {
       "function verifier() view returns (address)",
       // Read by the backend to confirm a placement.
       "function nonceUsed(address user, uint256 nonce) view returns (bool)",
+      "function nonceCancelled(address user, uint256 nonce) view returns (bool)",
     ];
     const EVENTS = [
       "event BuyPlaced(uint256 indexed orderId, address indexed user, uint256 usdcAmount, uint256 circleId)",
       "event BuyCancelled(uint256 indexed orderId, address indexed user)",
       "event BuySlotReleased(uint256 indexed orderId, address indexed user, uint8 status)",
+      "event NonceCancelled(address indexed user, uint256 indexed nonce)",
       "event VerifierSet(address indexed verifier)",
       "event Reconciled(uint256 indexed orderId, uint8 status)",
       "event LateCallback(uint256 indexed orderId, bool completed)",
@@ -656,6 +659,8 @@ describe("KontigoRampIntegrator", function () {
       "error UnexpectedValidate()",
       "error BadIntent()",
       "error IntentExpired()",
+      "error IntentUsed()",
+      "error IntentCancelled()",
       "error InvalidTransferDigits()",
       "error ZeroFiatAmount()",
       "error OrderIdInUse(uint256)",
@@ -792,6 +797,140 @@ describe("KontigoRampIntegrator", function () {
         integ,
         "BadIntent"
       );
+    });
+  });
+
+  describe("a wallet cancels a signed deposit that was not placed", function () {
+    const FAR = ethers.MaxUint256; // a signature that never expires
+    const NONCE = 77n;
+    const p = P(25);
+    const signed = async (nonce = NONCE, signer: any = user, deadline = FAR) => ({
+      user: signer.address,
+      nonce,
+      deadline,
+      sig: await signIntent(1, p, nonce, deadline, signer),
+    });
+    const placeWith = (s: any) => integ.connect(operator).placeBuyFor(p, s);
+    const refused = (call: Promise<unknown>, error: string) =>
+      expect(call).to.be.revertedWithCustomError(integ, error);
+    const usage = async (who = user.address) => [
+      await integ.inFlightBuys(who),
+      await integ.spentOf(who, await day()),
+      await integ.globalSpentOf(await day()),
+    ];
+
+    it("stops a signature that would otherwise work a year later, and uses no limit", async function () {
+      const [kept, cancelled] = [await signed(), await signed(NONCE + 1n)];
+      await time.increase(365 * 86400);
+      await completeBuy(await orderIdOf(await placeWith(kept), "BuyPlaced"));
+      const before = await usage();
+      await expect(integ.connect(user).cancelIntent(NONCE + 1n))
+        .to.emit(integ, "NonceCancelled")
+        .withArgs(user.address, NONCE + 1n);
+      await refused(placeWith(cancelled), "IntentCancelled");
+      expect(await usage()).to.deep.equal(before);
+    });
+
+    it("never reads as a placement: nonceUsed stays false", async function () {
+      await integ.connect(user).cancelIntent(NONCE);
+      expect(await integ.nonceCancelled(user.address, NONCE)).to.equal(true);
+      expect(await integ.nonceUsed(user.address, NONCE)).to.equal(false);
+      await refused(placeWith(await signed()), "IntentCancelled");
+      expect(await integ.nonceUsed(user.address, NONCE)).to.equal(false);
+      expect(await integ.queryFilter(integ.filters.BuyPlaced())).to.deep.equal([]);
+    });
+
+    it("refuses a nonce that already placed an order, and leaves that order open", async function () {
+      const s = await signed();
+      const id = await orderIdOf(await placeWith(s), "BuyPlaced");
+      const before = await usage();
+      await refused(integ.connect(user).cancelIntent(NONCE), "IntentUsed");
+      expect(await integ.nonceCancelled(user.address, NONCE)).to.equal(false);
+      expect((await integ.recs(id)).user).to.equal(user.address);
+      expect(await usage()).to.deep.equal(before);
+      await completeBuy(id);
+      await refused(integ.connect(user).cancelIntent(NONCE), "IntentUsed");
+      await refused(placeWith(s), "IntentUsed");
+      expect(await bal(user.address)).to.equal(U(25));
+    });
+
+    it("only affects the caller's own nonce, whoever calls", async function () {
+      await integ.connect(verifier).setVerified([stranger.address], true);
+      for (const who of [operator, owner, verifier, stranger]) {
+        await integ.connect(who).cancelIntent(NONCE);
+        expect(await integ.nonceCancelled(who.address, NONCE)).to.equal(true);
+      }
+      expect(await integ.nonceCancelled(user.address, NONCE)).to.equal(false);
+      await expect(placeWith(await signed())).to.emit(integ, "BuyPlaced");
+      await refused(placeWith(await signed(NONCE, stranger)), "IntentCancelled");
+      await expect(placeWith(await signed(NONCE + 1n, stranger))).to.emit(integ, "BuyPlaced");
+    });
+
+    it("is final and is recorded once", async function () {
+      await integ.connect(user).cancelIntent(NONCE);
+      await refused(integ.connect(user).cancelIntent(NONCE), "IntentCancelled");
+      const events = await integ.queryFilter(integ.filters.NonceCancelled(user.address, NONCE));
+      expect(events.length).to.equal(1);
+      for (const s of [await signed(), await signed(NONCE, user, FAR - 1n)])
+        await refused(placeWith(s), "IntentCancelled");
+      await expect(placeWith(await signed(NONCE + 1n))).to.emit(integ, "BuyPlaced");
+    });
+
+    it("works while deposits are paused and for a suspended or unverified wallet", async function () {
+      await integ.connect(operator).setPaused(true);
+      await integ.connect(user).cancelIntent(NONCE);
+      await integ.setPaused(false);
+      await refused(placeWith(await signed()), "IntentCancelled");
+
+      await integ.connect(operator).setSuspended(user.address, true);
+      await integ.connect(operator).setVerified([user.address], false);
+      await integ.connect(user).cancelIntent(NONCE + 1n);
+      await integ.setSuspended(user.address, false);
+      await integ.setVerified([user.address], true);
+      await refused(placeWith(await signed(NONCE + 1n)), "IntentCancelled");
+    });
+
+    it("accepts the nonce of an expired signature, which stays unusable", async function () {
+      const s = await signed(NONCE, user, BigInt(await time.latest()) + 60n);
+      await time.increase(120);
+      await integ.connect(user).cancelIntent(NONCE);
+      await refused(placeWith(s), "IntentExpired");
+      expect(await integ.nonceUsed(user.address, NONCE)).to.equal(false);
+    });
+
+    it("does not touch an order the wallet already has open", async function () {
+      const id = await orderIdOf(await placeWith(await signed()), "BuyPlaced");
+      const before = await usage();
+      await integ.connect(user).cancelIntent(NONCE + 1n);
+      expect(await usage()).to.deep.equal(before);
+      await completeBuy(id);
+      expect(await bal(user.address)).to.equal(U(25));
+      expect(await usage()).to.deep.equal([0n, U(25), U(25)]);
+      await refused(placeWith(await signed(NONCE + 1n)), "IntentCancelled");
+    });
+
+    it("can be sent by a delegated wallet without ETH, and not by its relayer alone", async function () {
+      // An EIP-7702 wallet runs its delegate's code at its own address, so the integrator sees
+      // the wallet as the caller while the relayer pays for gas.
+      const wallet = ethers.Wallet.createRandom();
+      const factory: any = await (
+        await ethers.getContractFactory("Account1271Factory")
+      ).deploy(stranger.address);
+      const code = await ethers.provider.getCode(await factory.accountImplementation());
+      await network.provider.send("hardhat_setCode", [wallet.address, code]);
+      await integ.connect(verifier).setVerified([wallet.address], true);
+      expect(await ethers.provider.getBalance(wallet.address)).to.equal(0n);
+
+      const relayer = stranger;
+      await integ.connect(relayer).cancelIntent(NONCE);
+      expect(await integ.nonceCancelled(wallet.address, NONCE)).to.equal(false);
+      const account = await ethers.getContractAt("Account1271", wallet.address, relayer);
+      const data = integ.interface.encodeFunctionData("cancelIntent", [NONCE]);
+      await expect(account.execute(integAddr, 0n, data))
+        .to.emit(integ, "NonceCancelled")
+        .withArgs(wallet.address, NONCE);
+      await refused(placeWith(await signed(NONCE, wallet)), "IntentCancelled");
+      await expect(placeWith(await signed(NONCE + 1n, wallet))).to.emit(integ, "BuyPlaced");
     });
   });
 
