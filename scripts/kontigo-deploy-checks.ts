@@ -223,6 +223,21 @@ export async function checkOwnerSafe(want: DeployExpectation, chainId: number): 
   }
 }
 
+/** The deployer owns the contract until the Safe accepts it, and the contract refuses an owner
+ *  as operator: `setOperator` would fail with the contract already created. */
+export function checkDeployer(
+  deployer: string | undefined,
+  want: Pick<DeployExpectation, "operator">,
+  dryRun: boolean
+): void {
+  if (!deployer) {
+    if (dryRun) return;
+    throw new Error("No deployer account: set DEPLOYER_PRIVATE_KEY or MNEMONIC_KEY");
+  }
+  if (deployer.toLowerCase() === want.operator.toLowerCase())
+    throw new Error("OPERATOR_ADDRESS is the deployer, which owns the contract until the handoff");
+}
+
 /** The deployed Diamond has no canonical token getter, so Sepolia needs an independently
  *  confirmed tuple. */
 async function checkPilot(want: DeployExpectation, chainId: number): Promise<void> {
@@ -237,6 +252,8 @@ async function checkPilot(want: DeployExpectation, chainId: number): Promise<voi
     want.globalDay > want.globalDayCeiling
   )
     throw new Error("Invalid pilot caps");
+  if (want.operator.toLowerCase() === want.ownerSafe.toLowerCase())
+    throw new Error("OPERATOR_ADDRESS is the Safe: the contract refuses its owner as operator");
   await checkOwnerSafe(want, chainId);
   if (chainId !== 84532) return;
   const expected = want.confirmedSepolia?.split(",").map((s) => ethers.getAddress(s.trim()));
@@ -441,11 +458,11 @@ async function getLogsAdaptive(
   }
 }
 
-/** Enabled members of a role at `head`: every key its set event ever named since
+/** Enabled members of a role or list at `head`: every key its set event ever named since
  *  deployment, kept if the mapping says it is enabled at `head`. */
 async function enabledAt(
   integrator: any,
-  event: "OperatorSet" | "CircleSet",
+  event: "OperatorSet" | "CircleSet" | "VerifiedSet",
   fromBlock: number,
   head: number,
   isEnabled: (key: any) => Promise<boolean>
@@ -606,6 +623,12 @@ export async function checkDeployed(
   const wantCircles = want.circles.map(String).sort();
   if (circles.join() !== wantCircles.join())
     failures.push(`circles enabled are [${circles}], expected [${wantCircles}]`);
+  // Not a failure: the Safe may have started. The deployer could verify before the handoff, too.
+  const verified = await enabledAt(integrator, "VerifiedSet", fromBlock, head, (a) =>
+    integrator.verified(a, at)
+  );
+  if (verified.length)
+    warnings.push(`${verified.length} wallets already verified, confirm each one: ${verified}`);
 
   let cfg: Awaited<ReturnType<typeof readConfig>> | null = null;
   try {

@@ -4,6 +4,7 @@ import {
   BASE_MAINNET,
   DeployExpectation,
   checkDeployed,
+  checkDeployer,
   assertNetwork,
   checkOwnerSafe,
   codeMismatches,
@@ -314,6 +315,22 @@ describe("KontigoRampIntegrator deploy checks", function () {
       }
     });
 
+    it("needs a deployer account to deploy, and none for a dry run", () => {
+      expect(() => checkDeployer(undefined, want, false)).to.throw(/DEPLOYER_PRIVATE_KEY/);
+      checkDeployer(undefined, want, true);
+      checkDeployer(stranger.address, want, false);
+    });
+
+    it("refuses an operator that would also be an owner, which the contract rejects after creation", async function () {
+      for (const dryRun of [true, false])
+        expect(() => checkDeployer(want.operator.toLowerCase(), want, dryRun)).to.throw(
+          /OPERATOR_ADDRESS/
+        );
+      await expect(preflight({ ...want, operator: want.ownerSafe }, 1337)).to.be.rejectedWith(
+        /OPERATOR_ADDRESS/
+      );
+    });
+
     it("refuses a USDC address without code", async function () {
       await expect(preflight({ ...want, usdc: want.operator }, 1337)).to.be.rejectedWith(/USDC/);
     });
@@ -363,6 +380,22 @@ describe("KontigoRampIntegrator deploy checks", function () {
       expect(await failuresOf()).to.match(/verifier is/);
       await asSafe("setVerifier", ethers.ZeroAddress);
       expect(await failuresOf()).to.equal("");
+    });
+
+    it("lists the wallets that are verified, and none whose verification was withdrawn", async function () {
+      const listed = async () =>
+        (await check()).warnings.filter((w) => /wallets already verified/.test(w));
+      expect(await listed()).to.deep.equal([]);
+      const [a, b, c] = signers.slice(2, 5).map((s) => s.address);
+      await asSafe("setVerified", [a, b, c], true);
+      await integ.connect(operator).setVerified([b], false);
+      const [note, ...others] = await listed();
+      expect(others).to.deep.equal([]);
+      for (const wallet of [a, c]) expect(note).to.include(wallet.toLowerCase());
+      expect(note)
+        .to.match(/^2 wallets/)
+        .and.not.include(b.toLowerCase());
+      expect((await check()).failures).to.deep.equal([]);
     });
 
     it("fails when the expected operator or circle is not enabled", async function () {

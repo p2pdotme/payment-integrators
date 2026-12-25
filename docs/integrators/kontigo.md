@@ -305,6 +305,7 @@ checks the Safe before deployment, before offering ownership and during
 the final read-only check. It compares the latest signer set and threshold
 with those inputs. Confirm those inputs independently before use.
 After the Safe accepts ownership, check the deployment with
-`CHECK_INTEGRATOR` and `DEPLOY_TX` from the same build. Use `PRE_WHITELIST=1`
+`CHECK_INTEGRATOR` and `DEPLOY_TX` from the same build. It also lists every wallet
+already verified: confirm each one. Use `PRE_WHITELIST=1`
 only before registration, then repeat without it. The integrator address,
 proxy implementation, operator and Safe are pending.

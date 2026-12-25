@@ -7,6 +7,7 @@ import {
   checkBlacklist,
   checkOwnerSafe,
   checkDeployed,
+  checkDeployer,
   parseCircles,
   parseUsdc,
   pilotCap,
@@ -28,7 +29,8 @@ import {
  * (Ownable2Step): the Safe must call `acceptOwnership()` before it is the owner.
  *
  * The dry run and the deploy both refuse, before any transaction: an unknown
- * DRY_RUN value, a zero OWNER_SAFE, a zero operator, a circle id that is not a
+ * DRY_RUN value, a zero OWNER_SAFE, a zero operator, an operator that is also the
+ * deployer or the Safe, a circle id that is not a
  * decimal in [1, 2^256 - 1] or is repeated, a Diamond with no code or that does not
  * answer getIntegratorConfig or getSmallOrderThreshold, a Diamond without a readable
  * ReputationManager, a USDC without code or not 6 decimals, a cap above its ceiling, a
@@ -37,7 +39,8 @@ import {
  * just before proposing ownership. If this fails, the deployer remains owner.
  *
  * Usage (exactly one mode: DRY_RUN=1, DEPLOY=1 or CHECK_INTEGRATOR; anything else,
- * including a misspelled variable, stops before touching the chain):
+ * including a misspelled variable, stops before touching the chain). Only DEPLOY=1 needs
+ * DEPLOYER_PRIVATE_KEY or MNEMONIC_KEY:
  *   DRY_RUN=1 npx hardhat run scripts/deploy-kontigo.ts --network baseSepolia
  *   DEPLOY=1  npx hardhat run scripts/deploy-kontigo.ts --network baseSepolia
  *   DEPLOY=1  npx hardhat run scripts/deploy-kontigo.ts --network base
@@ -55,7 +58,8 @@ import {
  * pilot), and the enabled operators
  * and circles are exactly the configured ones (rebuilt from the OperatorSet /
  * CircleSet logs since the deployment block, from an endpoint on the same chain that
- * has reached the checked block; set LOGS_RPC if your RPC caps eth_getLogs); and the
+ * has reached the checked block; set LOGS_RPC if your RPC caps eth_getLogs); wallets
+ * already verified are listed as a warning; and the
  * Diamond's own config for the integrator is active, not routed through the
  * integrator and pinned to this proxyImpl. Before P2P.me whitelists it, add
  * PRE_WHITELIST=1: a Diamond with no entry for it (all zero) is then a warning. Run
@@ -186,17 +190,10 @@ async function main() {
   await preflight(want, chainId);
 
   const [deployer] = await ethers.getSigners();
-  const deployerAddr = await deployer.getAddress();
-  const ctorArgs = [
-    diamondAddr,
-    usdcAddr,
-    deployerAddr,
-    perTxCeiling,
-    perUserDayCeiling,
-    globalDayCeiling,
-  ] as const;
+  const deployerAddr = await deployer?.getAddress();
+  checkDeployer(deployerAddr, want, DRY_RUN);
 
-  console.log("Deployer (initial owner):", deployerAddr);
+  console.log("Deployer (initial owner):", deployerAddr ?? "(no key set, required to deploy)");
   console.log("Diamond:                 ", diamondAddr);
   console.log("USDC:                    ", usdcAddr);
   console.log("ReputationManager (live):", await checkBlacklist(diamondAddr));
@@ -222,6 +219,14 @@ async function main() {
     return;
   }
 
+  const ctorArgs = [
+    diamondAddr,
+    usdcAddr,
+    deployerAddr,
+    perTxCeiling,
+    perUserDayCeiling,
+    globalDayCeiling,
+  ] as const;
   console.log("\nDeploying KontigoRampIntegrator...");
   const Factory = await ethers.getContractFactory("KontigoRampIntegrator");
   const integrator = await Factory.deploy(...ctorArgs);
