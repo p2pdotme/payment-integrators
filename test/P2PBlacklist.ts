@@ -1,6 +1,7 @@
 import { expect } from "chai";
 import { ethers } from "hardhat";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
+import { deployTerminal, linkIdOf, startEachTestInTheMorning } from "./helpers/merchantTerminal";
 
 /**
  * p2p.me's user blacklist applies to PayQR purchases too.
@@ -17,6 +18,8 @@ import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
  * the order.
  */
 describe("MerchantTerminalIntegrator — p2p.me blacklist", function () {
+  startEachTestInTheMorning();
+
   let merchant1: SignerWithAddress;
   let merchant2: SignerWithAddress;
   let relayer: SignerWithAddress;
@@ -34,23 +37,9 @@ describe("MerchantTerminalIntegrator — p2p.me blacklist", function () {
   const SECTOR = ethers.encodeBytes32String("Retail");
   const PK = "04" + "ab".repeat(64);
   const CONFIG = ethers.hexlify(ethers.toUtf8Bytes("encrypted-config-blob"));
-  const LINK_A = ethers.id("link-a");
+  const SALT_A = ethers.id("link-a");
+  let LINK_A: string;
   const enc = (label: string) => ethers.keccak256(ethers.toUtf8Bytes("enc-payout:" + label));
-
-  async function deployLibs(): Promise<Record<string, string>> {
-    const out: Record<string, string> = {};
-    for (const name of [
-      "PaymentLinksLib",
-      "MerchantRegistryLib",
-      "SettlementLib",
-      "MerchantImportLib",
-    ]) {
-      const c = await (await ethers.getContractFactory(name)).deploy();
-      await c.waitForDeployment();
-      out[name] = await c.getAddress();
-    }
-    return out;
-  }
 
   /** validateOrder runs inside the Diamond call, so UserProxy wraps its revert as CallFailed(bytes). */
   async function expectBlacklisted(tx: Promise<any>, account: string) {
@@ -76,14 +65,11 @@ describe("MerchantTerminalIntegrator — p2p.me blacklist", function () {
     rm = await (await ethers.getContractFactory("MockReputationManager")).deploy();
     await mockDiamond.setReputationManager(await rm.getAddress());
 
-    const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-      libraries: await deployLibs(),
-    });
-    integrator = await Integrator.deploy(
+    LINK_A = linkIdOf(merchant1.address, SALT_A);
+    ({ integrator } = await deployTerminal(
       await mockDiamond.getAddress(),
-      await mockUsdc.getAddress(),
-      []
-    );
+      await mockUsdc.getAddress()
+    ));
     client = await (
       await ethers.getContractFactory("SimpleERC721Client")
     ).deploy(await integrator.getAddress(), await mockUsdc.getAddress(), "Digital Item", "ITEM");
@@ -119,7 +105,7 @@ describe("MerchantTerminalIntegrator — p2p.me blacklist", function () {
   });
 
   it("refuses a link order on a blacklisted merchant's link", async function () {
-    await integrator.connect(merchant1).createLink(LINK_A, UNIT_PRICE, INR, 0, 1, CONFIG);
+    await integrator.connect(merchant1).createLink(SALT_A, UNIT_PRICE, INR, 0, 1, CONFIG);
     await rm.setBlacklisted(merchant1.address, true);
     await expectBlacklisted(linkOrder(LINK_A), merchant1.address);
     // The refused order did not take the link's single use.
@@ -128,7 +114,7 @@ describe("MerchantTerminalIntegrator — p2p.me blacklist", function () {
   });
 
   it("refuses a link order when p2p.me blacklisted the merchant's proxy (order.user)", async function () {
-    await integrator.connect(merchant1).createLink(LINK_A, UNIT_PRICE, INR, 0, 0, CONFIG);
+    await integrator.connect(merchant1).createLink(SALT_A, UNIT_PRICE, INR, 0, 0, CONFIG);
     const proxy = await integrator.proxyAddress(merchant1.address);
     await rm.setBlacklisted(proxy, true);
     await expectBlacklisted(linkOrder(LINK_A), proxy);

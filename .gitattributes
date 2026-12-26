@@ -1,0 +1,12 @@
+# The compiler puts a hash of the source text into the code. So these files, all that go into the
+# V4 merchant terminal, need the same line ends on every computer, and git on Windows changes them.
+# A clone that is older than this rule keeps the line ends it has. To deploy or to check the code,
+# make a new one with "git clone -c core.autocrlf=false".
+contracts/integrators/merchant-terminal/*.sol text eol=lf
+contracts/base/UserProxy.sol text eol=lf
+contracts/interfaces/IB2BGateway.sol text eol=lf
+contracts/interfaces/ICheckoutClient.sol text eol=lf
+contracts/interfaces/IMerchantTerminalLinks.sol text eol=lf
+contracts/interfaces/IOrderFlow.sol text eol=lf
+contracts/interfaces/IP2PIntegrator.sol text eol=lf
+contracts/interfaces/IReputationManager.sol text eol=lf

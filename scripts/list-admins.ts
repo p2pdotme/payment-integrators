@@ -1,157 +1,65 @@
 /**
- * Enumerate all admins/owners on a deployed integrator.
+ * Lists everybody with power on a deployed integrator, V4 or older, also its Router, or a
+ * relayer that is none. It only reads.
  *
- * The contract stores roles in a mapping (no enumeration getter), so we:
- *   1. scan access-control events for every address ever touched,
- *   2. read each address's LIVE roleOf() + isOwner() so the output reflects
- *      current state, not event history.
+ *   INTEGRATOR_ADDRESS=0x… npx hardhat run scripts/list-admins.ts --network base
  *
- * Read-only — no signer needed. Uses a PUBLIC Base Sepolia RPC directly by default
- * (the .env RPC may be a free-tier plan capped at 10-block eth_getLogs ranges);
- * finds the deployment block via getCode binary search, then scans logs in
- * adaptive chunks.
+ * The contracts cannot list their admins. So this reads every access event since the
+ * deployment to learn the names, and then asks the contract what each one holds now
+ * (scripts/lib/roles.ts). It stops if it notices that events are missing, because a list
+ * with somebody missing is worse than none. But a node can leave out one event without a
+ * sign. So when it matters, run this with two different nodes (LOGS_RPC).
  *
- * Env (addresses NOT hardcoded):
- *   INTEGRATOR_ADDRESS  (required) the live integrator to enumerate
- *   PUBLIC_RPC_URL      (optional) override the RPC (default https://sepolia.base.org)
+ * Environment (names only, see docs/integrators/merchant-terminal.env.example):
+ *   INTEGRATOR_ADDRESS     the integrator
+ *   LOGS_RPC, LOG_CHUNK    optional: another RPC for past events, blocks per request
  *
- *   INTEGRATOR_ADDRESS=0x... npx hardhat run scripts/list-admins.ts
+ * It reads old states of the chain, so the network's RPC must keep them (an archive node).
  */
-import { ethers } from "hardhat";
+import { ethers, network } from "hardhat";
+import { codeSize, logsProvider, runScript } from "./lib/chain";
+import { jobNames, OLD_ROLES, whoHasPower } from "./lib/roles";
 
-const INTEGRATOR = process.env.INTEGRATOR_ADDRESS || "";
-const PUBLIC_RPC = process.env.PUBLIC_RPC_URL || "https://sepolia.base.org";
-const ROLE_NAMES = ["NONE", "VIEWER", "SUPPORT", "MANAGER", "FINANCE"];
-
-const ABI = [
-  "event AdminAdded(address indexed admin)",
-  "event AdminRemoved(address indexed admin)",
-  "event AdminRoleSet(address indexed admin, uint8 role)",
-  "event OwnershipTransferred(address indexed previousOwner, address indexed newOwner)",
-  "event OwnerAdded(address indexed owner)",
-  "event OwnerRemoved(address indexed owner)",
-  "event SuperAdminTransferred(address indexed previous, address indexed next)",
-  "function superAdmin() view returns (address)",
-  "function ownerCount() view returns (uint256)",
-  "function roleOf(address) view returns (uint8)",
-  "function isOwner(address) view returns (bool)",
-];
-
-/** Lowest block where the contract has code (its deployment block). */
-async function findDeployBlock(
-  provider: InstanceType<typeof ethers.JsonRpcProvider>,
-  latest: number
-): Promise<number> {
-  let lo = 0,
-    hi = latest;
-  while (lo < hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    const code = await provider.getCode(INTEGRATOR, mid);
-    if (code === "0x") lo = mid + 1;
-    else hi = mid;
+export async function main() {
+  const { INTEGRATOR_ADDRESS = "", LOG_CHUNK } = process.env;
+  if (!ethers.isAddress(INTEGRATOR_ADDRESS)) {
+    throw new Error(`INTEGRATOR_ADDRESS: "${INTEGRATOR_ADDRESS}" is not an address`);
   }
-  return lo;
-}
+  const { chainId } = await ethers.provider.getNetwork();
+  const p = await whoHasPower(ethers.provider, INTEGRATOR_ADDRESS, {
+    logs: await logsProvider(chainId, ethers.provider),
+    chunk: LOG_CHUNK ? Number(LOG_CHUNK) : undefined,
+  });
 
-async function main() {
-  if (!ethers.isAddress(INTEGRATOR)) {
-    throw new Error(`INTEGRATOR_ADDRESS env var is missing or not an address: "${INTEGRATOR}"`);
-  }
-  const provider = new ethers.JsonRpcProvider(PUBLIC_RPC);
-  const net = await provider.getNetwork();
-  if (net.chainId !== 84532n)
-    throw new Error(`Wrong network: ${net.chainId}, expected 84532 (Base Sepolia)`);
-  const c = new ethers.Contract(INTEGRATOR, ABI, provider);
-  const iface = c.interface;
-
-  const latest = await provider.getBlockNumber();
-  const deployBlock = await findDeployBlock(provider, latest);
+  // Up to 23 bytes is still one person's wallet, see checkSafe.
+  const isContract = codeSize(await ethers.provider.getCode(p.superAdmin)) > 23;
   console.log(
-    `Deployed at block ${deployBlock}; scanning ${latest - deployBlock + 1} blocks to ${latest}...`
+    `Integrator   ${INTEGRATOR_ADDRESS} on ${network.name}, ${p.v4 ? "V4" : "V3 or older"}`
   );
-
-  // Scan ALL logs from the contract (address-only filter), decode, keep the
-  // access-control events. Adaptive chunk: halve on range errors.
-  const candidates = new Set<string>();
-  const wanted = new Set([
-    "AdminAdded",
-    "AdminRemoved",
-    "AdminRoleSet",
-    "OwnershipTransferred",
-    "OwnerAdded",
-    "OwnerRemoved",
-    "SuperAdminTransferred",
-  ]);
-  let from = deployBlock,
-    chunk = 10_000;
-  while (from <= latest) {
-    const to = Math.min(from + chunk - 1, latest);
-    try {
-      const logs = await provider.getLogs({ address: INTEGRATOR, fromBlock: from, toBlock: to });
-      for (const log of logs) {
-        let parsed;
-        try {
-          parsed = iface.parseLog(log);
-        } catch {
-          continue;
-        }
-        if (!parsed || !wanted.has(parsed.name)) continue;
-        for (const arg of parsed.args) {
-          if (typeof arg === "string" && ethers.isAddress(arg) && arg !== ethers.ZeroAddress) {
-            candidates.add(ethers.getAddress(arg));
-          }
-        }
-      }
-      from = to + 1;
-      if (chunk < 10_000) chunk *= 2; // recover after a shrink
-    } catch (e: any) {
-      if (chunk <= 10) throw e; // not a range problem — surface it
-      chunk = Math.floor(chunk / 2);
-    }
+  console.log(
+    `Super-admin  ${p.superAdmin} (${isContract ? "a contract" : "ONE PERSON'S WALLET"})`
+  );
+  if (p.pending !== ethers.ZeroAddress) {
+    const until = new Date(p.pendingExpiry * 1000).toISOString();
+    console.log(`Proposed     ${p.pending} as the next super-admin, until ${until}`);
+  }
+  if (p.router !== ethers.ZeroAddress) {
+    console.log(`Router       ${p.router}, by its answers (its code is not compared here)`);
+  }
+  if (p.relayer !== ethers.ZeroAddress) {
+    const what = "(NOT A ROUTER OF THIS CONTRACT), may act on orders or payouts";
+    console.log(`Relayer      ${p.relayer} ${what}`);
   }
 
-  // Live state for each candidate.
-  const superAdmin: string = await c.superAdmin();
-  const ownerCount: bigint = await c.ownerCount();
-  candidates.add(ethers.getAddress(superAdmin));
-
-  type Row = { addr: string; role: number; isOwner: boolean; isSuper: boolean };
-  const rows: Row[] = [];
-  for (const addr of candidates) {
-    const [role, own] = await Promise.all([c.roleOf(addr), c.isOwner(addr)]);
-    rows.push({
-      addr,
-      role: Number(role),
-      isOwner: Boolean(own),
-      isSuper: addr.toLowerCase() === superAdmin.toLowerCase(),
-    });
+  console.log(`\n${p.holders.length} other wallet(s) with access:`);
+  for (const h of p.holders) {
+    const what = p.v4
+      ? jobNames(h.jobs)
+      : [h.owner && "OWNER", h.role && OLD_ROLES[h.role]].filter(Boolean).join(" + ");
+    console.log(`  ${h.address}  ${what}`);
   }
-
-  const active = rows.filter((r) => r.role > 0).sort((a, b) => b.role - a.role);
-  const former = rows.filter((r) => r.role === 0);
-
-  console.log("");
-  console.log("Integrator :", INTEGRATOR, "(Base Sepolia)");
-  console.log("superAdmin :", superAdmin);
-  console.log("ownerCount :", ownerCount.toString());
-  console.log(`\n── Active admins/owners: ${active.length} ──`);
-  for (const r of active) {
-    const tags = [
-      ROLE_NAMES[r.role] ?? String(r.role),
-      r.isOwner ? "OWNER" : null,
-      r.isSuper ? "SUPER-ADMIN" : null,
-    ]
-      .filter(Boolean)
-      .join(" · ");
-    console.log(`  ${r.addr}  ${tags}`);
-  }
-  if (former.length) {
-    console.log(`\n── Formerly involved, now no role: ${former.length} ──`);
-    for (const r of former) console.log(`  ${r.addr}`);
-  }
+  if (p.former.length) console.log(`\n${p.former.length} wallet(s) that had access once:`);
+  for (const address of p.former) console.log(`  ${address}`);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exitCode = 1;
-});
+if (require.main === module) runScript(main);

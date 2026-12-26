@@ -2,6 +2,7 @@ import { expect } from "chai";
 import { ethers } from "hardhat";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
 import { time } from "@nomicfoundation/hardhat-network-helpers";
+import { JOB, deployTerminal, linkIdOf } from "./helpers/merchantTerminal";
 
 /**
  * Regression tests for the merchant-terminal audit (Sept 2026).
@@ -14,22 +15,6 @@ import { time } from "@nomicfoundation/hardhat-network-helpers";
 
 const SECTOR = ethers.encodeBytes32String("Retail");
 
-async function deployLibs(): Promise<Record<string, string>> {
-  const out: Record<string, string> = {};
-  for (const name of [
-    "PaymentLinksLib",
-    "MerchantRegistryLib",
-    "SettlementLib",
-    "MerchantImportLib",
-  ]) {
-    const F = await ethers.getContractFactory(name);
-    const c = await F.deploy();
-    await c.waitForDeployment();
-    out[name] = await c.getAddress();
-  }
-  return out;
-}
-
 describe("Audit 2026-09 regressions — merchant terminal", function () {
   let owner: SignerWithAddress;
   let merchant: SignerWithAddress;
@@ -41,6 +26,7 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
   let diamond: any;
   let integrator: any;
   let client: any;
+  let userProxy: any; // for its error CallFailed
 
   const USDC = (n: number | string) => ethers.parseUnits(n.toString(), 6);
   const UNIT = USDC(1);
@@ -49,18 +35,20 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
   const PK = "04" + "ab".repeat(64);
   const UPI = ethers.keccak256(ethers.toUtf8Bytes("enc-payout:shop@upi"));
   const CONFIG = "0x";
-  const LINK = ethers.id("audit-link");
+  const SALT = ethers.id("audit-link");
+  let LINK: string;
 
   beforeEach(async function () {
-    [owner, merchant, relayer, manager, other] = await ethers.getSigners();
+    [, merchant, relayer, manager, other] = await ethers.getSigners();
     usdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
     diamond = await (
       await ethers.getContractFactory("MockDiamond")
     ).deploy(await usdc.getAddress());
-    const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-      libraries: await deployLibs(),
-    });
-    integrator = await Integrator.deploy(await diamond.getAddress(), await usdc.getAddress(), []);
+    // `owner` is the Safe here: the one address with every power (V4).
+    ({ integrator, safe: owner } = await deployTerminal(
+      await diamond.getAddress(),
+      await usdc.getAddress()
+    ));
     client = await (
       await ethers.getContractFactory("SimpleERC721Client")
     ).deploy(await integrator.getAddress(), await usdc.getAddress(), "Item", "ITEM");
@@ -70,10 +58,28 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
 
     await integrator.connect(merchant).registerMerchant(UPI, "Shop", INR_CODE, SECTOR);
     await integrator.setTrustedRelayer(relayer.address);
+    LINK = linkIdOf(merchant.address, SALT);
+    // These findings were made with 25 sales a day. V4 starts at 5.
+    await integrator.setDailyLimit(25);
+    userProxy = await ethers.getContractFactory("UserProxy");
   });
 
   const placeLinkOrder = (qty = 1) =>
     integrator.connect(relayer).relayerPlaceOrder(LINK, client.target, 1, qty, INR, 0, PK);
+
+  /**
+   * `order` is refused by one of the sale limits. They are checked inside the
+   * Diamond's call, so the merchant's proxy wraps the error: CallFailed(error).
+   */
+  const expectRefused = (order: Promise<unknown>, error: string) =>
+    expect(order)
+      .to.be.revertedWithCustomError(userProxy, "CallFailed")
+      .withArgs(integrator.interface.encodeErrorResult(error, []));
+
+  /** Moves to the start of the next UTC day, so that midnight never falls inside a test. */
+  async function startNewDay() {
+    await time.increaseTo((Math.floor((await time.latest()) / 86400) + 1) * 86400);
+  }
 
   async function lastLinkOrderId(): Promise<bigint> {
     const evs = await integrator.queryFilter(integrator.filters.LinkOrderPlaced());
@@ -89,7 +95,7 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
 
   // ─── M-1 ──────────────────────────────────────────────────────────
   it("M-1: abandoned link checkouts no longer block the merchant's own till", async function () {
-    await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
+    await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
     const limit = Number(await integrator.dailyLimit()); // 25
     for (let i = 0; i < limit; i++) await placeLinkOrder(1);
 
@@ -103,8 +109,8 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
 
   // ─── H-1 ──────────────────────────────────────────────────────────
   it("H-1: a MANAGER can no longer make itself trustedRelayer", async function () {
-    await integrator.connect(owner).setRole(manager.address, 3); // MANAGER
-    await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
+    await integrator.connect(owner).setRoles(manager.address, JOB.MANAGER);
+    await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
     await placeLinkOrder(5);
     const orderId = await lastLinkOrderId();
 
@@ -125,7 +131,7 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
     // `relayer` IS the trusted relayer here, set by the super-admin.
     await expect(
       integrator.connect(relayer).deliverFiatPayout(sellId, "relayer-chosen-payload")
-    ).to.be.revertedWithCustomError(integrator, "OnlyOwner");
+    ).to.be.revertedWithCustomError(integrator, "OnlyMerchant");
     await expect(integrator.connect(merchant).deliverFiatPayout(sellId, "p")).to.emit(
       integrator,
       "WithdrawalUpiDelivered"
@@ -158,30 +164,39 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
   });
 
   // ─── L-1 ──────────────────────────────────────────────────────────
-  it("L-1: SUPPORT-tier admins and above can revoke a link; VIEWER cannot", async function () {
-    await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
-    await integrator.connect(owner).setRole(other.address, 1); // VIEWER
+  it("L-1: SUPPORT can revoke a link; every other job cannot", async function () {
+    await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
+    await integrator.connect(owner).setRoles(other.address, JOB.ALL & ~JOB.SUPPORT);
     await expect(integrator.connect(other).revokeLink(LINK)).to.be.revertedWithCustomError(
       integrator,
       "NotLinkOwner"
     );
-    await integrator.connect(owner).setRole(manager.address, 2); // SUPPORT
+    await integrator.connect(owner).setRoles(manager.address, JOB.SUPPORT);
     await expect(integrator.connect(manager).revokeLink(LINK)).to.emit(integrator, "LinkRevoked");
   });
 
   // ─── L-2 ──────────────────────────────────────────────────────────
   it("L-2: currency codes must be uppercase A-Z, at registration and on links", async function () {
-    for (const bad of ["inr", "In", "IN1", "I-R"]) {
+    // "@" comes right before A, "[" right after Z.
+    for (const bad of ["inr", "In", "IN1", "I-R", "IN@", "IN["]) {
       await expect(
         integrator.connect(other).registerMerchant(UPI, "Shop2", bad, SECTOR)
       ).to.be.revertedWithCustomError(integrator, "InvalidCurrency");
     }
-    await expect(
-      integrator
-        .connect(merchant)
-        .createLink(LINK, 0, ethers.encodeBytes32String("brl"), 0, 0, CONFIG)
-    ).to.be.revertedWithCustomError(integrator, "InvalidCurrency");
+    for (const bad of ["brl", "BR@", "BR["]) {
+      await expect(
+        integrator
+          .connect(merchant)
+          .createLink(SALT, 0, ethers.encodeBytes32String(bad), 0, 0, CONFIG)
+      ).to.be.revertedWithCustomError(integrator, "InvalidCurrency");
+    }
     await integrator.connect(other).registerMerchant(UPI, "Shop2", "BRL", SECTOR);
+
+    // Every capital letter is fine on a link, A and Z too.
+    const alphabet = ethers.encodeBytes32String("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    await integrator.connect(merchant).createLink(SALT, 0, alphabet, 0, 0, CONFIG);
+    const link = await integrator.getLink(linkIdOf(merchant.address, SALT));
+    expect(link.currency).to.equal(alphabet);
   });
 
   // ─── L-3 ──────────────────────────────────────────────────────────
@@ -229,7 +244,7 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
 
   // ─── I-3 ──────────────────────────────────────────────────────────
   it("I-3: recovering a stranded LINK buy clears its false-claim strike", async function () {
-    await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
+    await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
     await placeLinkOrder(3);
     const orderId = await lastLinkOrderId();
     await diamond.simulateOrderAccepted(orderId); // an LP took it
@@ -246,7 +261,7 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
 
   // ─── Re-audit R-2 ─────────────────────────────────────────────────
   it("R-2: the order and fiat-withdrawal paths cap pubKey at 256 bytes", async function () {
-    await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
+    await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
     const long = "04" + "ab".repeat(128); // 258 chars
     await expect(
       integrator.connect(relayer).relayerPlaceOrder(LINK, client.target, 1, 1, INR, 0, long)
@@ -264,20 +279,21 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
 
   // ─── PR #108 review, blocker #3 — link orders are bounded again ────
   describe("review #3: pending link orders keep link sales under dailyLimit", function () {
+    beforeEach(startNewDay);
+
     // The reviewer's PoC, flipped: it used to pass with dailyTxCount = 100.
     it("orders placed before mark-paid can no longer complete past dailyLimit", async function () {
-      await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG); // unlimited uses
+      await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG); // unlimited uses
       const limit = Number(await integrator.dailyLimit()); // 25
       const ids: bigint[] = [];
-      for (let i = 0; i < limit * 4; i++) {
-        try {
-          await placeLinkOrder(1);
-          ids.push(await lastLinkOrderId());
-        } catch {
-          // refused once paid + pending reaches the limit
-        }
+      for (let i = 0; i < limit; i++) {
+        await placeLinkOrder(1);
+        ids.push(await lastLinkOrderId());
       }
-      expect(ids.length).to.equal(limit); // only `limit` placements got through
+      // The PoC's other 75: refused, because paid + pending has reached the limit.
+      for (let i = limit; i < limit * 4; i++) {
+        await expectRefused(placeLinkOrder(1), "DailyLimitReached");
+      }
       for (const id of ids) {
         await diamond.simulateOrderAccepted(id);
         await integrator.connect(relayer).relayerMarkPaid(LINK, id);
@@ -288,32 +304,49 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
     });
 
     it("abandoned link orders never block counter (POS) sales", async function () {
-      await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
+      await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
       for (let i = 0; i < 25; i++) await placeLinkOrder(1);
-      await expect(placeLinkOrder(1)).to.be.reverted; // link room used up (pending)
+      await expectRefused(placeLinkOrder(1), "DailyLimitReached"); // link room used up (pending)
       await expect(
         integrator.connect(merchant).userPlaceOrder(client.target, 1, 1, INR, 0, PK)
       ).to.emit(integrator, "OrderPlaced"); // the till still works
     });
 
     it("a cancelled pending order frees its reservation", async function () {
-      await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
+      await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
       for (let i = 0; i < 25; i++) await placeLinkOrder(1);
-      await expect(placeLinkOrder(1)).to.be.reverted;
+      await expectRefused(placeLinkOrder(1), "DailyLimitReached");
       await diamond.simulateOrderCancelled(await lastLinkOrderId()); // the Diamond's cancel callback
       await expect(placeLinkOrder(1)).to.emit(integrator, "LinkOrderPlaced");
     });
 
     it("pending reservations expire with the UTC day", async function () {
-      await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
+      await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
       for (let i = 0; i < 25; i++) await placeLinkOrder(1);
-      await expect(placeLinkOrder(1)).to.be.reverted;
+      await expectRefused(placeLinkOrder(1), "DailyLimitReached");
       await time.increase(86400);
       await expect(placeLinkOrder(1)).to.emit(integrator, "LinkOrderPlaced");
     });
 
+    it("yesterday's open link order, cancelled today, frees no place today", async function () {
+      await integrator.setDailyLimit(2);
+      await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
+      await placeLinkOrder(1);
+      const yesterdays = await lastLinkOrderId();
+
+      await time.increase(86400);
+      for (let i = 0; i < 2; i++) await placeLinkOrder(1); // today is full
+      await expect(diamond.simulateOrderCancelled(yesterdays))
+        .to.emit(integrator, "OrderCancelled")
+        .withArgs(yesterdays, merchant.address);
+
+      // The link gets its use back. The place it held was yesterday's, so today stays full.
+      expect((await integrator.getLink(LINK)).uses).to.equal(2n);
+      await expectRefused(placeLinkOrder(1), "DailyLimitReached");
+    });
+
     it("a link order completed WITHOUT mark-paid (dispute path) still frees its reservation", async function () {
-      await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
+      await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
       for (let i = 0; i < 25; i++) await placeLinkOrder(1);
       await diamond.simulateOrderComplete(await lastLinkOrderId()); // no relayerMarkPaid
       await expect(placeLinkOrder(1)).to.emit(integrator, "LinkOrderPlaced");
@@ -321,16 +354,12 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
   });
 
   // ─── PR #108 review, blocker #4 — a range around the limits ──────
-  // Owners and the super-admin set a [min, max] range — any owner may lower a
-  // max, only the super-admin may raise one; FINANCE admins cannot set it.
-  // MANAGER admins move the limits inside it. Starting range 1-25 a day,
-  // 1-100 USDC.
-  describe("review #4: limit range (min/max) set by owners, raised only by the super-admin", function () {
-    let finance: SignerWithAddress;
+  // The limits for everybody (sales a day, USDC a sale) stay inside a [min, max]
+  // range. In V4 the range AND the limits for everybody are the Safe's; a MANAGER
+  // sets only one shop's own daily limit. Starting range 1-25 a day, 1-100 USDC.
+  describe("review #4: limit range (min/max), set by the Safe", function () {
     beforeEach(async function () {
-      finance = (await ethers.getSigners())[6];
-      await integrator.connect(owner).setRole(manager.address, 3); // MANAGER
-      await integrator.connect(owner).setRole(finance.address, 4); // FINANCE
+      await integrator.connect(owner).setRoles(manager.address, JOB.ALL);
     });
 
     it("starts at 1-25 orders a day and 1-100 USDC a sale", async function () {
@@ -338,116 +367,72 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
       expect([minD, maxD, minC, maxC]).to.deep.equal([1n, 25n, USDC(1), USDC(100)]);
     });
 
-    it("a MANAGER moves limits inside the range, never outside it", async function () {
-      await integrator.connect(manager).setDailyLimit(10);
-      await integrator.connect(manager).setDailyLimit(25); // = max: fine
-      await integrator.connect(manager).setPerTxCap(INR, USDC(100)); // = max: fine
-      await integrator.connect(manager).setPerTxCap(INR, USDC(1)); // = min: fine
+    it("the limits move inside the range, never outside it, not even for the Safe", async function () {
+      await integrator.setDailyLimit(10);
+      await integrator.setDailyLimit(25); // = max: fine
+      await integrator.setPerTxCap(INR, USDC(100)); // = max: fine
+      await integrator.setPerTxCap(INR, USDC(1)); // = min: fine
       for (const bad of [0, 26, 1000])
-        await expect(integrator.connect(manager).setDailyLimit(bad)).to.be.revertedWithCustomError(
+        await expect(integrator.setDailyLimit(bad)).to.be.revertedWithCustomError(
           integrator,
           "LimitOutOfBounds"
         );
       for (const bad of [USDC("0.5"), USDC("100.000001"), USDC(5000)])
-        await expect(
-          integrator.connect(manager).setPerTxCap(INR, bad)
-        ).to.be.revertedWithCustomError(integrator, "LimitOutOfBounds");
-      await integrator.connect(manager).setPerTxCap(INR, 0); // clearing an override is always allowed
+        await expect(integrator.setPerTxCap(INR, bad)).to.be.revertedWithCustomError(
+          integrator,
+          "LimitOutOfBounds"
+        );
+      await integrator.setPerTxCap(INR, 0); // clearing an override is always allowed
       expect(await integrator.perTxCap(INR)).to.equal(USDC(50)); // back to the INR default
     });
 
-    it("no admin role changes the range — FINANCE, MANAGER and SUPPORT included", async function () {
-      // FINANCE is money recovery. Letting it set the range let one finance
-      // key lift the limits to anything (team review): now it is refused.
-      for (const who of [finance, manager, merchant]) {
-        await expect(
-          integrator.connect(who).setLimitBounds(1, 5, USDC(1), USDC(10)) // even LOWERING
-        ).to.be.revertedWithCustomError(integrator, "OnlyOwner");
+    it("no job changes the range or the limits for everybody, not even all jobs together", async function () {
+      for (const who of [manager, merchant]) {
+        const as = integrator.connect(who);
+        for (const call of [
+          as.setLimitBounds(1, 5, USDC(1), USDC(10)), // even LOWERING
+          as.setLimitBounds(1, 1000, USDC(1), USDC(5000)),
+          as.setDailyLimit(20),
+          as.setPerTxCap(INR, USDC(80)),
+          as.setMerchantDailyCeiling(10),
+        ])
+          await expect(call).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
       }
-      await integrator.connect(owner).setRole(other.address, 2); // SUPPORT
-      await expect(
-        integrator.connect(other).setLimitBounds(1, 1000, USDC(1), USDC(5000))
-      ).to.be.revertedWithCustomError(integrator, "OnlyOwner");
       expect(await integrator.limitBounds()).to.deep.equal([1n, 25n, USDC(1), USDC(100)]);
+      expect(await integrator.dailyLimit()).to.equal(25n);
     });
 
-    it("a FINANCE admin keeps its own powers: it still moves limits inside the range", async function () {
-      await integrator.connect(finance).setDailyLimit(20);
-      await integrator.connect(finance).setPerTxCap(INR, USDC(80));
-      expect(await integrator.dailyLimit()).to.equal(20n);
-      await expect(integrator.connect(finance).setDailyLimit(26)).to.be.revertedWithCustomError(
-        integrator,
-        "LimitOutOfBounds"
-      );
-    });
-
-    it("any owner can LOWER the range, but only the super-admin can RAISE a max", async function () {
-      await integrator.connect(owner).addOwner(other.address); // an owner, not the super-admin
-      // Lowering, and moving a min inside the current max: fine for an owner.
-      await expect(integrator.connect(other).setLimitBounds(2, 20, USDC(5), USDC(80)))
+    it("raising the max lets the limits go up, and link sales follow the new limit", async function () {
+      await expect(integrator.setLimitBounds(1, 1000, USDC(1), USDC(5000)))
         .to.emit(integrator, "LimitBoundsSet")
-        .withArgs(2, 20, USDC(5), USDC(80));
-      await integrator.connect(other).setLimitBounds(2, 20, USDC(5), USDC(80)); // same max: not a raise
-      // Raising EITHER max, even by one unit, needs the super-admin.
-      for (const [maxD, maxC] of [
-        [21, USDC(80)],
-        [20, USDC(80) + 1n],
-        [1000, USDC(5000)],
-      ] as [number, bigint][]) {
-        await expect(
-          integrator.connect(other).setLimitBounds(1, maxD, USDC(1), maxC)
-        ).to.be.revertedWithCustomError(integrator, "RaiseNeedsSuperAdmin");
-      }
-      expect(await integrator.limitBounds()).to.deep.equal([2n, 20n, USDC(5), USDC(80)]);
-      // The super-admin can raise it…
-      await expect(integrator.connect(owner).setLimitBounds(1, 800, USDC(1), USDC(3000)))
-        .to.emit(integrator, "LimitBoundsSet")
-        .withArgs(1, 800, USDC(1), USDC(3000));
-      // …an owner can bring it down again, but not back up.
-      await integrator.connect(other).setLimitBounds(1, 100, USDC(1), USDC(500));
-      await expect(
-        integrator.connect(other).setLimitBounds(1, 800, USDC(1), USDC(3000))
-      ).to.be.revertedWithCustomError(integrator, "RaiseNeedsSuperAdmin");
-    });
-
-    it("an owner that is removed loses the power to lower the range too", async function () {
-      await integrator.connect(owner).addOwner(other.address);
-      await integrator.connect(other).setLimitBounds(1, 20, USDC(1), USDC(80));
-      await integrator.connect(owner).removeOwner(other.address);
-      await expect(
-        integrator.connect(other).setLimitBounds(1, 10, USDC(1), USDC(50))
-      ).to.be.revertedWithCustomError(integrator, "OnlyOwner");
-    });
-
-    it("raising the max lets a MANAGER raise the limit — any number the range allows", async function () {
-      await integrator.connect(owner).setLimitBounds(1, 1000, USDC(1), USDC(5000)); // super-admin
-      await integrator.connect(manager).setDailyLimit(1000);
-      await integrator.connect(manager).setPerTxCap(INR, USDC(5000));
+        .withArgs(1, 1000, USDC(1), USDC(5000));
+      await integrator.setDailyLimit(1000);
+      await integrator.setPerTxCap(INR, USDC(5000));
       expect(await integrator.dailyLimit()).to.equal(1000n);
       expect(await integrator.perTxCap(INR)).to.equal(USDC(5000));
-      // …and link sales follow the new limit (review #3 bound moves with it).
-      await integrator.connect(manager).setDailyLimit(40);
-      await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
+      // review #3's bound moves with it.
+      await startNewDay();
+      await integrator.setDailyLimit(40);
+      await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
       for (let i = 0; i < 40; i++) await placeLinkOrder(1);
-      await expect(placeLinkOrder(1)).to.be.reverted; // 41st refused at the new limit
+      await expectRefused(placeLinkOrder(1), "DailyLimitReached"); // 41st refused at the new limit
     });
 
     it("narrowing the range takes effect at once, for the daily limit and every per-tx cap", async function () {
-      await integrator.connect(manager).setDailyLimit(20);
+      await integrator.setDailyLimit(20);
       const BRL = ethers.encodeBytes32String("BRL");
-      await integrator.connect(manager).setPerTxCap(BRL, USDC(90)); // an existing override
-      await integrator.connect(owner).addOwner(other.address); // lowering: any owner
-      await expect(integrator.connect(other).setLimitBounds(1, 5, USDC(1), USDC(30)))
+      await integrator.setPerTxCap(BRL, USDC(90)); // an existing override
+      await expect(integrator.setLimitBounds(1, 5, USDC(1), USDC(30)))
         .to.emit(integrator, "DailyLimitSet")
         .withArgs(5); // the live limit is pulled down into the range
       expect(await integrator.dailyLimit()).to.equal(5n);
       expect(await integrator.perTxCap(INR)).to.equal(USDC(30)); // default 50 → capped at 30
       expect(await integrator.perTxCap(BRL)).to.equal(USDC(30)); // override 90 → capped at 30
-      await integrator.connect(merchant).createLink(LINK, 0, INR, 0, 0, CONFIG);
-      await expect(placeLinkOrder(31)).to.be.reverted; // over the new cap
+      await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
+      await expectRefused(placeLinkOrder(31), "ExceedsPerTxCap"); // over the new cap
       await placeLinkOrder(30);
-      // Raising the min pulls limits up the same way (raising the max: super-admin).
-      await integrator.connect(owner).setLimitBounds(10, 50, USDC(40), USDC(100));
+      // Raising the min pulls limits up the same way.
+      await integrator.setLimitBounds(10, 50, USDC(40), USDC(100));
       expect(await integrator.dailyLimit()).to.equal(10n);
       expect(await integrator.perTxCap(INR)).to.equal(USDC(50)); // default back inside [40, 100]
     });

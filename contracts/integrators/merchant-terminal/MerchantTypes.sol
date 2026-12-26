@@ -30,9 +30,9 @@ library MerchantTypes {
         // stored on-chain in plaintext (public-chain PII leak). The app encrypts
         // the handle CLIENT-SIDE to the merchant's relay pubkey before sending it
         // here; the contract treats it as an opaque blob it never decodes. The
-        // LP/app decrypts off-chain when building the payout.
+        // app decrypts it off-chain when building the payout for the LP.
         //
-        // MAY BE EMPTY: optional at registration, required by `_checkWithdraw`.
+        // MAY BE EMPTY: optional at registration, required for a fiat payout.
         bytes encPayoutId;
         string shopName;
         bytes32 currency; // offramp currency, e.g. bytes32("INR"|"BRL"|"ARS") — set once at registration
@@ -58,8 +58,8 @@ library MerchantTypes {
     }
 
     /// @dev The range the merchant limits must stay within (PR #108 review #4).
-    ///      Set by owners (any owner may lower a max; only the super-admin may
-    ///      raise one); MANAGER admins move the limits inside it. Caps are USDC 6-decimals and apply to every currency.
+    ///      Set by the Safe. A merchant's own daily limit has another maximum
+    ///      (merchantDailyCeiling). Caps are USDC 6-decimals and apply to every currency.
     struct LimitBounds {
         uint64 minDaily;
         uint64 maxDaily;

@@ -34,46 +34,59 @@ import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
  *         integrator registers with usdcThroughIntegrator = false — the
  *         Diamond sends USDC to the proxy at completion and onOrderComplete
  *         pulls it into this contract, where it sits in settlement buckets
- *         (SETTLEMENT_PERIOD).
+ *         (lockPeriod).
  *
  *         SELL flow (fiat withdrawal): the merchant's own proxy places the sell
  *         order; this contract funds that proxy with the USDC at placement and
  *         passes the merchant's RELAY PUBKEY (secp256k1, the same identity used
- *         for BUY) as userPubKey, in the merchant's own currency. The actual
- *         payout handle (UPI/PIX) is NOT placed on-chain here — it is delivered
- *         later, encrypted to that pubkey, via `deliverFiatPayout` →
+ *         for BUY) as userPubKey, in the merchant's own currency or another one
+ *         (withdrawFiatIn). The actual payout handle (UPI/PIX) is NOT placed on-chain
+ *         here: it is delivered later, encrypted for the LP, via `deliverFiatPayout` →
  *         `setSellOrderUpi`. If a sell order is cancelled on the Diamond, the
  *         USDC is refunded to the proxy; `reconcileWithdrawal` sweeps it back and
  *         re-credits the merchant so no funds are stranded.
  *
  *         Limits enforced in validateOrder: a per-transaction cap of 50 USDC for
- *         INR merchants / 100 USDC default (perTxCap, admin-tunable via setPerTxCap)
- *         and DAILY_TX_LIMIT = 25 orders per merchant per UTC day (admin-tunable via
- *         setDailyLimit, and per merchant via setMerchantDailyLimit). The system
- *         proxy is carved out so withdrawals never hit merchant buy-side limits.
+ *         INR merchants / 100 USDC default (perTxCap, tunable via setPerTxCap) and
+ *         a number of orders per merchant per UTC day: 5 to start with, 25 once the
+ *         owner passed a face check (confirmFace), or the merchant's own number
+ *         (setMerchantDailyLimit). A fiat withdrawal is a SELL order of the
+ *         merchant's own proxy and never counts against these limits.
+ *
+ *         CONTROL (V4): no single person controls this contract. The super-admin
+ *         is a Safe (multisig) set at creation; the deploying wallet never has any
+ *         power. Everyone else holds separate JOBS the Safe gives and takes away
+ *         (setRoles). Both emergency stops end by themselves: anyone with the
+ *         PAUSER job can stop NEW PAYMENTS for 72 hours, and only the Safe can stop
+ *         WITHDRAWALS, for 72 hours at most.
+ *
+ *         EARLIER VERSIONS: every version is a new contract, and the old ones stay
+ *         live with their own balances. This one is told their addresses at creation:
+ *         it carries merchants over on first use (MerchantImportLib), and it answers
+ *         and takes payments for links made on the version just before it
+ *         (PaymentLinksLib).
  */
 contract MerchantTerminalIntegrator is IP2PIntegrator {
     using SafeERC20 for IERC20;
 
     // ─── Errors ───────────────────────────────────────────────────────
     error OnlyDiamond();
-    error OnlyOwner();
-    /// @dev A super-admin-only action was called by someone who isn't the super-admin.
+    /// @dev Only the merchant themself may do this — not even the Safe.
+    error OnlyMerchant();
+    /// @dev A Safe-only action was called by someone who isn't the super-admin.
     error OnlySuperAdmin();
-    /// @dev The super-admin is the single unremovable root of access control — it
-    ///      can be neither removed as an owner nor demoted below FINANCE by anyone.
-    error CannotRemoveSuperAdmin();
-    /// @dev The last remaining owner can't be removed (never orphan the contract).
-    error LastOwner();
-    /// @dev Raised when the caller's role tier is below what an action requires.
-    ///      Carries (required, actual) tier values so the admin panel can show
-    ///      exactly which role is needed. required/actual are the Role enum uint8.
-    error NotAuthorized(uint8 required, uint8 actual);
+    /// @dev The caller does not hold the job this action needs. `role` is its bit
+    ///      (1 PAUSER, 2 SUPPORT, 4 MANAGER, 8 FINANCE, 16 FACE_CHECK). A new name
+    ///      on purpose: V3's NotAuthorized carried levels 0-4, which mean other
+    ///      things.
+    error MissingRole(uint8 role);
+    /// @dev setRoles was given a bit that is no job.
+    error UnknownRole();
     error InvalidAddress();
     error AlreadyRegistered();
     error NotRegistered();
     /// @dev Withdrawal attempted before a payout handle was set. The handle is
-    ///      optional at registration and required here — see _checkWithdraw.
+    ///      optional at registration and required for a fiat payout — see _withdrawFiat.
     error PayoutHandleNotSet();
     /// @dev Thrown by MerchantRegistryLib via delegatecall. Declared here as
     ///      well so it appears in THIS contract's ABI: a library revert bubbles
@@ -81,6 +94,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      integrator ABI could not otherwise name it — it would surface as an
     ///      undecodable 4-byte blob in front of a merchant.
     error BusinessSectorRequired();
+    /// @dev Raised in MerchantImportLib: `previous` has this shop, but its record could
+    ///      not be read. The call needs more gas.
+    error UnreadableRecord(address previous);
     /// @dev Named MerchantIsFrozen because events and errors share one
     ///      identifier namespace and the event MerchantFrozen keeps the
     ///      canonical name (the backend indexes events).
@@ -115,9 +131,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     error NotLinkOwner();
     error LinkOrdersDisabled();
     error OnlyTrustedRelayer();
-    /// @dev Disputes through this contract are for LINK orders only. A fiat
-    ///      withdrawal is also owned by the merchant's proxy, and a won dispute
-    ///      on it would strand the refund there (review #118, finding 1).
+    /// @dev Disputes through this contract are for LINK orders only (review #118,
+    ///      finding 1). A fiat withdrawal belongs to the merchant's proxy too. If p2p.me
+    ///      gives one back, FINANCE collects it with adminForceSettle (_openWithdrawal).
     error NotALinkOrder();
     /// @dev The merchant's own dispute opens MERCHANT_DISPUTE_DELAY after
     ///      placement, so the customer gets the first chance (finding 2).
@@ -134,25 +150,28 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     error OfframpInsufficientPool();
     error WithdrawalNotFound();
     error InvalidCurrency();
-    /// @dev A limit outside the allowed [min, max] range, or a range with
-    ///      min > max / min = 0.
+    /// @dev A limit outside the allowed [min, max] range, a range with
+    ///      min > max / min = 0, or a fee above 100%.
     error LimitOutOfBounds();
-    /// @dev Raised by MerchantRegistryLib: only the super-admin may raise a max.
-    error RaiseNeedsSuperAdmin();
+    /// @dev confirmFace on a merchant who already passed it, or who has a limit of
+    ///      their own.
+    error LimitAlreadySet();
     /// @dev Raised by MerchantRegistryLib: setMerchantDailyLimit on address(0).
     error InvalidMerchant();
     error WithdrawalInFlight();
     error FiatAlreadyDelivered();
-    /// @dev deliverFiatPayout called on an order the Diamond no longer holds in
+    /// @dev deliverFiatPayout called on an order the Diamond does not hold in
     ///      ACCEPTED — e.g. a retry after an auto-cancel. Blocks the retry window
     ///      where the fee could be debited a second time (feeAdvanced overwrite).
     error WithdrawalNotDeliverable();
     /// @dev An admin-set settlement lock fell outside [MIN,MAX]_SETTLEMENT_PERIOD.
     error InvalidLockPeriod();
-    /// @dev A new-activity action (place order / withdraw) was attempted while the
-    ///      integrator is paused (break-glass). Recovery/admin paths are exempt.
+    /// @dev A new payment or a new link was attempted while payments are paused.
     error Paused();
-    /// @dev pause()/unpause() called when already in that state (no-op guard).
+    /// @dev A withdrawal was attempted while the Safe has withdrawals stopped.
+    error WithdrawalsStopped();
+    /// @dev A pause or a withdrawal stop that is already in that state, or a stop
+    ///      with none of its 72 hours left.
     error PauseUnchanged();
     /// @dev adminEscheat called on a merchant that is NOT frozen, or that has not
     ///      been continuously frozen for the full ESCHEAT_PERIOD (90 days) yet.
@@ -174,7 +193,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     // ─── Payment links ────────────────────────────────────────────────
     // Emitted from PaymentLinksLib, which runs by DELEGATECALL — so the emitter
     // address is THIS contract and topic0 is unchanged. Declared here too so the
-    // events remain in this contract's ABI for indexers and the Worker.
+    // events remain in this contract's ABI for indexers and the relayer.
     /// @param encryptedConfig Opaque blob, encrypted client-side to the
     ///        merchant's own relay key: their internal order reference and
     ///        free-form description. Emitted, never stored — the merchant's
@@ -189,6 +208,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         bytes encryptedConfig
     );
     event LinkRevoked(bytes32 indexed linkId, address indexed revokedBy);
+    /// @notice A link made on the previous integrator was copied here, at its first
+    ///         payment, revocation or strike reset on this contract.
+    event LinkImported(bytes32 indexed linkId, address indexed owner);
     event LinkStrikesReset(bytes32 indexed linkId, uint16 clearedCount);
     /// @dev Emitted alongside `OrderPlaced`, giving indexers a genuine on-chain
     ///      linkId → orderId correlation for webhook delivery.
@@ -217,12 +239,17 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         address): a merchant's record was copied from a previous integrator.
     event MerchantImported(address indexed merchant, address indexed fromIntegrator, bool frozen);
     event PreviousIntegratorsSet(address[] previous);
+    /// @param amount What the merchant was credited: the sale minus PayQR's fee.
     event OrderCompleted(
         uint256 indexed orderId,
         address indexed merchant,
         uint256 amount,
         uint256 unlockTimestamp
     );
+    /// @notice The Safe set the fee `merchant` pays on orders placed from now on.
+    event FeeSet(address indexed merchant, uint256 bps);
+    /// @notice PayQR's fee on one completed sale. Not emitted when it is 0.
+    event FeeTaken(uint256 indexed orderId, address indexed merchant, uint256 fee);
     event OrderCancelled(uint256 indexed orderId, address indexed merchant);
     event WithdrawalFiat(
         address indexed merchant,
@@ -234,13 +261,13 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     event WithdrawalUSDC(address indexed merchant, uint256 amount);
     event WithdrawalReconciled(address indexed merchant, uint256 indexed orderId, uint256 amount);
     /// @dev Emitted when a COMPLETED SELL withdrawal is finalised and its in-flight
-    ///      slot freed. `recredit` is any proxy leftover swept back (0 on the clean
-    ///      path). Emitted unconditionally so the freed slot is observable off-chain.
+    ///      slot freed. `recredit` is what the payout did not use, swept back (0 on the
+    ///      clean path). Emitted unconditionally so the freed slot is observable off-chain.
     event WithdrawalFinalized(address indexed merchant, uint256 indexed orderId, uint256 recredit);
     /// @notice A COMPLETED BUY whose onOrderComplete callback had reverted (leaving
     ///         the merchant's USDC stranded on their proxy, uncredited) was recovered
-    ///         by an owner via sweepStrandedBuy: the proxy balance was swept into
-    ///         custody and credited to the merchant. `amount` is what was credited.
+    ///         via sweepStrandedBuy: the order's own USDC was swept into custody and
+    ///         credited to the merchant. `amount` is what was credited, after PayQR's fee.
     event StrandedBuyRecovered(uint256 indexed orderId, address indexed merchant, uint256 amount);
     event MerchantFrozen(address indexed merchant);
     event MerchantUnfrozen(address indexed merchant);
@@ -249,23 +276,22 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         balance moved; totalOwed drops by exactly this and the merchant's
     ///         buckets are zeroed so the funds can never be double-claimed.
     event MerchantEscheated(address indexed merchant, address indexed to, uint256 amount);
-    /// @notice USDC held ABOVE totalOwed (donations, Diamond over-refunds, capped
-    ///         reconcile remainders) was skimmed by the super-admin to `to`. This can
-    ///         never touch merchant-owed funds: the amount is bounded by
+    /// @notice USDC held ABOVE totalOwed (PayQR's fees, and USDC sent straight to this
+    ///         contract) was skimmed by the Safe to `to`. This can never touch
+    ///         merchant-owed funds: the amount is bounded by
     ///         `balanceOf(this) - totalOwed`, so the solvency invariant is preserved
     ///         by construction.
     event ExcessSkimmed(address indexed to, uint256 amount);
     event PerTxCapSet(bytes32 indexed currency, uint256 cap);
     event DailyLimitSet(uint256 newLimit);
-    /// @notice A MANAGER gave `merchant` their own daily order limit, or cleared
-    ///         it (limit 0 = back on the global `dailyLimit`). Emitted by
-    ///         MerchantRegistryLib; declared here for the ABI.
+    /// @notice `merchant` got their own daily order limit, from a MANAGER or from
+    ///         confirmFace, or a MANAGER cleared it (limit 0 = back on the global
+    ///         `dailyLimit`). For a MANAGER, MerchantRegistryLib emits it.
     event MerchantDailyLimitSet(address indexed merchant, uint256 limit);
     /// @notice The per-merchant ceiling changed. Emitted by MerchantRegistryLib;
     ///         declared here for the ABI.
     event MerchantDailyCeilingSet(uint256 ceiling);
-    /// @notice An owner (lowering) or the super-admin changed the range the
-    ///         limits must stay within.
+    /// @notice The Safe changed the range the limits must stay within.
     event LimitBoundsSet(uint256 minDaily, uint256 maxDaily, uint256 minCap, uint256 maxCap);
     /// @notice The GLOBAL settlement lock (default for currencies with no override)
     ///         was changed. `newPeriod` is in seconds.
@@ -274,31 +300,21 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         period==0, falling back to the global default). `period` is seconds.
     event LockPeriodSet(bytes32 indexed currency, uint256 period);
     event TrustedRelayerSet(address indexed relayer);
-    event AdminAdded(address indexed admin);
-    event AdminRemoved(address indexed admin);
-    /// @notice Emitted whenever an admin's role changes (including to NONE on
-    ///         removal). `role` is the Role enum value
-    ///         (0=NONE,1=VIEWER,2=SUPPORT,3=MANAGER,4=FINANCE).
-    event AdminRoleSet(address indexed admin, uint8 role);
-    /// @dev DEPRECATED / never emitted (audit #6). This multi-owner integrator has
-    ///      no single-owner "transfer": ownership changes go through OwnerAdded /
-    ///      OwnerRemoved, and ROOT changes through SuperAdminTransferred. Kept only
-    ///      for ABI stability with legacy indexers; it will never fire.
-    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
-    event OwnerAdded(address indexed owner);
-    event OwnerRemoved(address indexed owner);
-    /// @notice The super-admin (the single unremovable root of access control) was
-    ///         handed off from `previous` to `next`.
+    /// @notice `who` now holds exactly these jobs (the sum of their bits; 0 = none).
+    ///         Also emitted when a pause uses up the caller's PAUSER job.
+    event RolesSet(address indexed who, uint8 roles);
+    /// @notice The super-admin (the Safe, the single root of access control) was set
+    ///         at creation or handed off from `previous` to `next`.
     event SuperAdminTransferred(address indexed previous, address indexed next);
     /// @notice AUDIT FIX B: a two-step super-admin handoff was PROPOSED (`next`
     ///         must call acceptSuperAdmin to complete it). `next`==0 cancels.
     event SuperAdminTransferStarted(address indexed current, address indexed next);
-    /// @notice Break-glass: new BUY orders and all withdrawals are halted (`by` =
-    ///         the owner who flipped it). In-flight order completion, reconciliation,
-    ///         and admin recovery paths keep working — this stops NEW activity, it
-    ///         does not freeze existing custody.
+    /// @notice `by` stopped new payments and new links for 72 hours (see pause).
     event PausedSet(address indexed by);
     event UnpausedSet(address indexed by);
+    /// @notice The Safe stopped withdrawals until `until`, or ended the stop early
+    ///         (`until` = now).
+    event WithdrawalsStoppedSet(uint256 until);
 
     // ─── Immutables ───────────────────────────────────────────────────
     address public immutable diamond;
@@ -306,20 +322,12 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         resolve which token to block from user-initiated sweep —
     ///         UserProxy.sweepERC20 calls `IUsdcSource(integrator()).usdc()`.
     IERC20 public immutable usdc;
-    /// @notice MULTI-OWNER root admins. Each owner has FULL access (top tier —
-    ///         manages the admin set, ownership, everything). The
-    ///         deployer is the first owner; more can be seeded at construction and
-    ///         added/removed later. The last owner can never be removed (so the
-    ///         contract can't be orphaned). Sits ABOVE the 5-tier role system.
-    mapping(address => bool) public isOwner;
-    uint256 public ownerCount;
-    /// @notice THE SUPER-ADMIN: the single unremovable root of access control.
-    ///         It is always ALSO an owner (so it keeps full FINANCE-tier powers),
-    ///         but sits strictly above every owner: only the super-admin can add or
-    ///         remove owners and assign/revoke roles. Crucially, NO ONE can remove
-    ///         or demote the super-admin — not another owner, not itself via the
-    ///         owner path. The role only ever moves via `transferSuperAdmin`, an
-    ///         explicit self-initiated handoff. Seeded to the deployer at construction.
+    /// @notice THE SUPER-ADMIN: a Safe (multisig), the single root of access
+    ///         control. Set at creation, so the deploying wallet never holds any
+    ///         power, and passes every job check below. It gives and removes jobs,
+    ///         sets fees and everything that touches all merchants, ends a pause and
+    ///         can stop withdrawals. It only ever moves by the two-step handoff
+    ///         (transferSuperAdmin, acceptSuperAdmin), and only to a contract.
     address public superAdmin;
     /// @notice AUDIT FIX B: the proposed next super-admin in a two-step handoff.
     ///         transferSuperAdmin sets this; the role only moves when this address
@@ -332,26 +340,28 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     uint256 public pendingSuperAdminExpiry;
     /// @notice Pinned at deploy. Submit this address alongside the integrator
     ///         address when filing the whitelist request — the Diamond's
-    ///         `registerIntegrator(integrator, proxyImpl, source)` records it
-    ///         for the CREATE2-auth path that authorizes proxy calls.
+    ///         `registerIntegrator` records it for the CREATE2-auth path that
+    ///         authorizes proxy calls.
     address public immutable proxyImpl;
 
     // ─── Constants ────────────────────────────────────────────────────
-    /// @dev Per-transaction cap depends on the sale currency: India (INR) is
-    ///      capped lower than other markets. `perTxCap(currency)` resolves it.
-    ///      PER_TX_CAP is kept as the INR cap for source/ABI compatibility.
+    /// @dev Per-transaction cap depends on the merchant's REGISTERED currency: India
+    ///      (INR) is capped lower than other markets. `perTxCap(currency)` resolves it.
+    ///      PER_TX_CAP is kept as the INR cap for source compatibility.
     uint256 internal constant PER_TX_CAP = MerchantRegistryLib.PER_TX_CAP_INR; // INR: 50 USDC
     uint256 internal constant PER_TX_CAP_INR = MerchantRegistryLib.PER_TX_CAP_INR; // India: 50 USDC
     uint256 internal constant PER_TX_CAP_DEFAULT = MerchantRegistryLib.PER_TX_CAP_DEFAULT; // other markets: 100 USDC
-    /// @dev Default daily order limit. The LIVE limit is the mutable `dailyLimit`
-    ///      below (admin-settable via setDailyLimit), initialised to this. The
-    ///      constant is kept for source/ABI reference.
+    /// @dev Orders a day for a merchant with no limit of their own. The LIVE number
+    ///      is the mutable `dailyLimit` below (setDailyLimit), which starts at this.
+    uint256 internal constant START_DAILY_LIMIT = 5;
+    /// @dev Orders a day once the owner passed the face check (confirmFace). Also
+    ///      the starting maximum of both daily limits (limitBounds, merchantDailyCeiling).
     uint256 internal constant DAILY_TX_LIMIT = 25;
     /// @dev DEFAULT settlement lock. The LIVE lock is the mutable `settlementPeriod`
     ///      (super-admin-settable via setSettlementPeriod), optionally overridden
     ///      per-currency via setLockPeriod — so hold times are tunable per country
     ///      from the dashboard with NO redeploy. This constant is the initial global
-    ///      default and is kept for source/ABI reference.
+    ///      default.
     uint256 internal constant SETTLEMENT_PERIOD = 10 minutes;
     /// @dev Safety bounds on any admin-set settlement lock. The lock is the
     ///      solvency/fraud window: too short collapses it (funds unlock before a
@@ -359,14 +369,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      via setSettlementPeriod / setLockPeriod must fall within [MIN,MAX].
     uint256 internal constant MIN_SETTLEMENT_PERIOD = 1 minutes;
     uint256 internal constant MAX_SETTLEMENT_PERIOD = 30 days;
-    /// @dev Hard ceiling on a merchant's stored buckets. Withdrawals compact
-    ///      spent buckets, so this bounds the per-call loop cost and prevents
-    ///      an unbounded-array gas-griefing / self-DoS surface.
-    uint256 internal constant MAX_BUCKETS = 256;
 
     /// @dev Length caps (audit 2026-09 L-3). 128 bytes fits a long shop name in
     ///      any script (~40 Devanagari characters); the payout blob is an ECIES
-    ///      ciphertext stored as text, ~330 bytes for a typical UPI id.
+    ///      ciphertext stored as text, 514 to 546 bytes for a typical UPI id.
     uint256 internal constant MAX_SHOP_NAME = 128;
     uint256 internal constant MAX_PAYOUT_BLOB = 1024;
     uint256 internal constant MAX_PUBKEY = 256;
@@ -383,6 +389,13 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      proposal can't be redeemed months later by a since-compromised key.
     uint256 internal constant SUPER_ADMIN_HANDOFF_TTL = 7 days;
 
+    /// @dev Both emergency stops end by themselves after this long at most.
+    uint256 internal constant MAX_STOP = 72 hours;
+    /// @dev Withdrawals must have been open this long before the Safe can use
+    ///      another full MAX_STOP. Without a gap, "72 hours at most" could be
+    ///      repeated without end.
+    uint256 internal constant STOP_GAP = 7 days;
+
     /// @dev Mirrors OrderProcessorStorage.OrderStatus on the Diamond — used
     ///      by reconcileWithdrawal to read the authoritative terminal state.
     ///      Enum order: PLACED=0, ACCEPTED=1, PAID=2, COMPLETED=3, CANCELLED=4.
@@ -397,9 +410,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      placement. The customer can file from 15 min, so they go first and
     ///      the merchant cannot use up the order's one dispute with wrong digits.
     uint256 internal constant MERCHANT_DISPUTE_DELAY = 6 hours;
-    /// @dev p2p.me's dispute window: a dispute can be raised up to 24 h after
-    ///      placement. Past it, a paid-then-cancelled link order cannot come
-    ///      back, so the link use it holds may be released (releaseLinkClaim).
+    /// @dev p2p.me's dispute window: up to 24 h after placement, that second included.
+    ///      After it a paid-then-cancelled link order can no longer be disputed, so its
+    ///      use may be released (p2p.me's admin can still reopen it: releaseLinkClaim).
     uint256 internal constant DISPUTE_WINDOW = 24 hours;
 
     // ─── State ────────────────────────────────────────────────────────
@@ -407,26 +420,29 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     // SettlementBucket and Merchant now live in MerchantTypes so the external
     // libraries can name them. Same fields, same order, same storage slots.
 
-    /// @dev Tracks an in-flight INR withdrawal (SELL order) so a Diamond-side
-    ///      cancellation can be reconciled: USDC refunded to the system proxy
-    ///      is swept back and re-credited to the merchant as a fresh unlocked
-    ///      bucket. `settled` is a replay guard.
+    /// @dev Tracks a fiat withdrawal (SELL order) so a Diamond-side
+    ///      cancellation can be reconciled: USDC refunded to the merchant's proxy
+    ///      is swept back and re-credited to the merchant. `settled` means closed: the
+    ///      slot is free. Money can still come back after that (_openWithdrawal).
     struct PendingWithdrawal {
         address merchant;
         uint256 amount; // principal escrowed for THIS order (excludes fee)
         bool settled;
         bool upiDelivered; // setSellOrderUpi (fund+approve) has run for this SELL
-        uint256 feeAdvanced; // fee topped up from the pool for THIS order (for exact recovery)
+        uint256 feeAdvanced; // fee of THIS order, charged to the merchant (for exact recovery)
         // AUDIT FIX #10/#11: whether this withdrawal's in-flight slot has been
         // RELEASED (inFlightWithdrawals decremented). Tracked as its own flag so the
         // decrement is IDEMPOTENT across every settle/recovery path (_releaseSlot no-
         // ops if already freed) — the slot is released exactly once no matter which
         // of reconcile / finalize / adminAbort / adminForceSettle / adminForceUnwedge
-        // / adminForceAbandonWedge runs. In the current paths slotFreed and `settled`
-        // always move together; the separate flag also leaves room to free the slot
-        // without settling (a capability the recovery design keeps available) while
-        // never risking a double-decrement.
+        // / adminForceAbandonWedge runs. It becomes true together with `settled`. A
+        // closed withdrawal can open again for money that comes late, and be closed
+        // again: its slot was given back the first time.
         bool slotFreed;
+        uint256 taken; // what the Diamond took from the proxy when this was delivered
+        // What has come back to the merchant's balance so far. Never more than was put
+        // in, `amount + feeAdvanced`, however often and in however many parts.
+        uint256 returned;
     }
 
     /// @notice Running sum of every merchant's bucket balance. The contract's
@@ -436,10 +452,20 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         can never go under-collateralized against what merchants are owed.
     uint256 public totalOwed;
 
+    /// @notice PayQR's fee per merchant, in basis points (1 = 0.01%). 0 for
+    ///         everyone until the Safe sets it (setFee).
+    mapping(address => uint256) public feeBps;
+    /// @notice BUY order id => the fee it was PLACED under. A later setFee never
+    ///         changes an order that already exists, nor money already credited.
+    mapping(uint256 => uint256) public orderFeeBps;
+
     mapping(address => MerchantTypes.Merchant) public merchants;
     mapping(address => bool) public registered;
+    /// @notice BUY order id => the merchant it is for. Kept when the order is
+    ///         cancelled, because p2p.me can still reopen and complete it;
+    ///         cleared once its money is credited.
     mapping(uint256 => address) public orderToMerchant;
-    /// @notice BUY order id => whether onOrderComplete has ALREADY credited it.
+    /// @notice BUY order id => whether it has ALREADY been credited here.
     ///         Defense-in-depth idempotency (audit Finding 2): the Diamond
     ///         guarantees a B2B order completes exactly once, but this makes a
     ///         double completion a no-op regardless — a second onOrderComplete for
@@ -448,9 +474,11 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         completion callback reverted (funds stranded on the proxy), this
     ///         stayed false, so the stranded-recovery path knows the credit is owed.
     mapping(uint256 => bool) public orderCompleted;
-    /// @notice BUY order id => the UTC day it was placed, so onOrderCancel only
+    /// @notice BUY order id => the UTC day it was placed, or for a link order the day
+    ///         it was marked paid (LINK_PENDING until then), so onOrderCancel only
     ///         releases a daily-count slot for the CURRENT day (a stale cross-day
-    ///         cancel must not decrement a freshly-rolled counter).
+    ///         cancel must not decrement a freshly-rolled counter). 0 = nothing
+    ///         left to release: already cancelled or credited, or not a BUY.
     mapping(uint256 => uint256) internal orderPlacementDay;
 
     // ─── Payment links ────────────────────────────────────────────────
@@ -474,7 +502,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      in a contract that is at the EIP-170 ceiling.
     mapping(bytes32 => PaymentLinksLib.PaymentLink) internal links;
 
-    /// @dev owner => every link id they have created, in creation order.
+    /// @dev owner => every link id of theirs recorded here: made here, or copied (LinkImported).
     ///      `links` above answers "who owns THIS link" and cannot answer the
     ///      reverse — a mapping keeps no record of which keys were written — so
     ///      without this the only source was the LinkCreated log, read by a
@@ -500,22 +528,22 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      Transient (EIP-1153) — costs nothing beyond the transaction.
     bool transient _sellPlacement;
 
-    /// @notice Kill switch for `relayerPlaceOrder` only. The relayer key lives
-    ///         on an internet-facing service, so operations needs a lever that
-    ///         stops link orders WITHOUT clearing `trustedRelayer` — which
-    ///         would also break `deliverFiatPayout` for every merchant
-    ///         mid-withdrawal. Defaults open; MANAGER can close it instantly.
+    /// @notice Kill switch for `relayerPlaceOrder` and `relayerCancelOrder`. The
+    ///         relayer key lives on an internet-facing service, so operations needs a
+    ///         lever that stops link orders WITHOUT clearing `trustedRelayer`, which
+    ///         would also stop customers from marking orders in flight as paid.
+    ///         Defaults open; the Safe switches it (setLinkOrdersEnabled).
     bool public linkOrdersEnabled = true;
     mapping(uint256 => PendingWithdrawal) public withdrawals;
-    /// @notice proxy address => the EOA it was deployed for. Set in
-    ///         _ensureProxy. Lets validateOrder recognize a SELL placed by one
-    ///         of our own merchant proxies (the carve-out) without trusting a
-    ///         caller-supplied address.
+    /// @notice proxy address => the merchant it was deployed for. Set in
+    ///         _ensureProxy. Lets validateOrder and onOrderComplete turn one of our
+    ///         own proxies back into its merchant, without trusting a caller-supplied
+    ///         address.
     mapping(address => address) public proxyMerchant;
 
-    /// @notice Optional per-currency per-tx cap override set by the owner. 0 =
+    /// @notice Optional per-currency per-tx cap override set by the Safe. 0 =
     ///         no override (fall back to the INR/default rule). This lets a NEW
-    ///         country get any cap on-chain from the admin dashboard WITHOUT a
+    ///         country get its own cap inside limitBounds, on-chain and WITHOUT a
     ///         contract change or redeploy — adding a country never touches code.
     mapping(bytes32 => uint256) internal perTxCapOverride;
 
@@ -532,33 +560,33 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         Resolved per merchant via `lockPeriod(currency)`.
     mapping(bytes32 => uint256) internal lockPeriodOverride;
 
-    /// @notice Live daily order limit per merchant (admin-settable via
-    ///         setDailyLimit — no redeploy). Initialised to DAILY_TX_LIMIT (25).
+    /// @notice Live daily order limit of every merchant without a limit of their own
+    ///         (setDailyLimit). Starts at START_DAILY_LIMIT (5).
     uint256 public dailyLimit;
 
     /// @notice The range the limits must stay within (PR #108 review #4):
     ///         (minDaily, maxDaily, minCap, maxCap), caps in USDC 6-decimals for
-    ///         every currency. Owners and the super-admin set the range with
-    ///         setLimitBounds — any owner may lower a max, only the super-admin
-    ///         may raise one; MANAGER admins (and above) set the
-    ///         limits inside it with setDailyLimit / setPerTxCap. Both change from
-    ///         the dashboard with no redeploy. Two tiers so the max is a real
-    ///         ceiling for MANAGERs: they can move a limit, not its max.
+    ///         every currency. The Safe sets the range with setLimitBounds and the
+    ///         limits inside it with setDailyLimit / setPerTxCap.
     MerchantTypes.LimitBounds public limitBounds;
 
-    /// @notice One merchant's own daily order limit, as a MANAGER set it with
-    ///         setMerchantDailyLimit. 0 = none: the merchant follows the global
-    ///         `dailyLimit`. The limit that APPLIES (this, pulled inside
-    ///         `limitBounds`, or the global one) is `getDailyTxInfo(m).limit`.
+    /// @notice One merchant's own daily order limit, set by a MANAGER
+    ///         (setMerchantDailyLimit) or by the face check (confirmFace). 0 = none:
+    ///         the merchant follows the global `dailyLimit`. The limit that APPLIES
+    ///         (this, pulled inside its range, or the global one) is
+    ///         `getDailyTxInfo(m).limit`.
     mapping(address => uint256) public merchantDailyLimit;
 
     /// @notice The ceiling every merchant's OWN daily limit must stay under —
     ///         apart from `limitBounds.maxDaily`, the global limit's (review
-    ///         round 3, note 1): giving one merchant more than the global maximum
-    ///         no longer widens the global range for every MANAGER. Starts at
-    ///         DAILY_TX_LIMIT. Owners lower it, only the super-admin raises it
+    ///         round 3, note 1): a busy website can be given more than the global
+    ///         maximum. Starts at DAILY_TX_LIMIT. Only the Safe changes it
     ///         (setMerchantDailyCeiling); lowering it applies at once.
     uint256 public merchantDailyCeiling;
+
+    /// @notice Whether `merchant` already used confirmFace. It works once per
+    ///         merchant, so it can never undo a limit a MANAGER set afterwards.
+    mapping(address => bool) public faceChecked;
 
     /// @notice The link relayer (the LinkRouter): the only caller of
     ///         relayerPlaceOrder / relayerMarkPaid / relayerCancelOrder.
@@ -566,38 +594,37 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         (setTrustedRelayer). It has NO payout authority — see H-1 there.
     address public trustedRelayer;
 
-    /// @notice Admin set for the admin dashboard. Kept as a plain bool for
-    ///         backwards compatibility (isAdmin / ABI): true whenever the wallet
-    ///         holds ANY non-NONE role. The role tier is in `adminRole` below.
-    mapping(address => bool) public admins;
+    // ─── Jobs ─────────────────────────────────────────────────────────
+    //
+    // A job is a SWITCH, not a level: it gives its own actions and nothing else,
+    // and one person can hold several. What each one can do:
+    //
+    //   PAUSER      1  pause new payments for 72 hours, once
+    //   SUPPORT     2  freeze a merchant, revoke a link, clear a link's strikes
+    //   MANAGER     4  a merchant's own daily limit, unfreeze a merchant
+    //   FINANCE     8  close a stuck fiat withdrawal
+    //   FACE_CHECK 16  move a new merchant from 5 to 25 orders a day, once
+    //
+    // Off-chain the relayer reads the same jobs (live keys and websites: MANAGER).
+    uint8 internal constant PAUSER = 1;
+    uint8 internal constant SUPPORT = 2;
+    uint8 internal constant MANAGER = 4;
+    uint8 internal constant FINANCE = 8;
+    uint8 internal constant FACE_CHECK = 16;
+    uint8 internal constant ALL_ROLES = 31;
 
-    /// @notice ROLE-BASED ACCESS CONTROL. Roles are HIERARCHICAL by value: a
-    ///         higher tier can do everything a lower tier can, PLUS its own
-    ///         actions. Five tiers, least-privilege:
-    ///         • NONE    (0): not an admin.
-    ///         • VIEWER  (1): read-only — all views, no writes. For auditors /
-    ///                        support staff who only need to SEE merchant activity.
-    ///         • SUPPORT (2): + freeze / unfreeze a merchant (the safety switch).
-    ///         • MANAGER (3): + config — setPerTxCap, setDailyLimit,
-    ///                        setMerchantDailyLimit (under the owners'
-    ///                        merchantDailyCeiling), setTrustedRelayer.
-    ///         • FINANCE (4): + money recovery — adminAbortWithdrawal, adminForceSettle.
-    ///         The OWNER sits above all tiers (implicitly FINANCE) and is the ONLY
-    ///         one who can assign roles, add/remove admins, or transfer ownership.
-    enum Role {
-        NONE,
-        VIEWER,
-        SUPPORT,
-        MANAGER,
-        FINANCE
-    }
-    mapping(address => Role) public adminRole;
+    /// @notice The jobs `who` holds, as the sum of their bits (0 = none). Starts
+    ///         empty: nobody is carried over from an earlier contract.
+    ///         It replaces V3's roleOf, whose levels 0-4 were compared with >=.
+    ///         Test ONE BIT of this (rolesOf & 4 != 0), never compare it.
+    mapping(address => uint8) public rolesOf;
 
-    /// @dev Earlier integrators, newest first, whose merchants are carried over
-    ///      on first use — so an upgrade never makes a merchant register again,
-    ///      and a merchant frozen there arrives frozen here. Set once by the
-    ///      super-admin; see setPreviousIntegrators and MerchantImportLib.
-    address[] internal previousIntegrators;
+    /// @notice Earlier integrators, newest first, whose merchants are carried over
+    ///         on first use — so an upgrade never makes a merchant register again,
+    ///         and a merchant frozen there arrives frozen here. The first one also
+    ///         answers for its own payment links (PaymentLinksLib). Fixed at
+    ///         creation; see MerchantImportLib.
+    address[] public previousIntegrators;
 
     /// @dev Pending link orders per merchant for the current UTC day, packed
     ///      (day << 128) | count. See PaymentLinksLib.reservePending.
@@ -619,7 +646,8 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     }
 
     /// @dev The guard's check-and-take, out of line: a modifier body is copied
-    ///      into every function that uses it, and this one guards 21.
+    ///      into every function that uses it, and this one guards every function that
+    ///      moves money or places an order (the callbacks have their own, below).
     function _enter() private {
         if (_locked != 1) revert Reentrancy();
         _locked = 2;
@@ -628,8 +656,8 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     /// @dev A SECOND, independent guard for the Diamond's callbacks.
     ///
     ///      The two protect different things. `nonReentrant` stops a caller
-    ///      re-entering one of OUR entrypoints. This one stops the Diamond
-    ///      delivering the same callback twice. Sharing one flag conflates them,
+    ///      re-entering one of OUR entrypoints. This one stops a callback that
+    ///      arrives inside another callback. Sharing one flag conflates them,
     ///      and that conflation is a live bug the moment an entrypoint calls the
     ///      Diamond in a way that calls straight back:
     ///
@@ -641,8 +669,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      no revert to notice. Both callbacks are `onlyDiamond`, so nothing
     ///      untrusted can reach this guard.
     ///
-    ///      Transient (EIP-1153): costs no storage slot, and the contract is
-    ///      within ~130 bytes of the EIP-170 ceiling.
+    ///      Transient (EIP-1153): costs no storage slot, and few bytes.
     bool transient _cbLocked;
 
     modifier nonReentrantCallback() {
@@ -656,24 +683,35 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         _cbLocked = true;
     }
 
-    // ─── Break-glass pause ────────────────────────────────────────────
-    /// @notice When true, NEW activity (place order, all withdrawals) is halted.
-    ///         It does NOT freeze funds or block recovery — in-flight order
-    ///         completion (Diamond callbacks), reconciliation, and admin recovery
-    ///         paths keep working so a paused system can still be safely wound down.
-    ///         This is the "stop taking new orders/withdrawals" switch. Flippable by
-    ///         any owner so the break-glass is fast and never bottlenecked on one key.
-    bool public paused;
+    // ─── Emergency stops ──────────────────────────────────────────────
+    //
+    // Two separate switches, and both end by themselves. Neither touches what is
+    // already under way: completion and cancel callbacks, "I have paid", customer
+    // cancels, disputes, payouts already placed and every recovery path go on.
 
-    /// @dev Gate NEW-activity entry points. Recovery/admin/Diamond-callback paths
-    ///      are deliberately NOT gated (see `paused`).
+    /// @notice New payments and new links are paused until this time (pause).
+    uint256 public pausedUntil;
+    /// @notice Withdrawals are stopped until this time (stopWithdrawals). Once it is
+    ///         past, it is when the last stop ended.
+    uint256 public withdrawalsStoppedUntil;
+    /// @notice Seconds that an early end (resumeWithdrawals) left of the last stop's
+    ///         72 hours. A new stop within the next 7 days gets only these.
+    uint256 public stopLeft;
+
+    /// @notice Whether new payments and new links are paused right now.
+    function paused() public view returns (bool) {
+        return block.timestamp < pausedUntil;
+    }
+
+    /// @dev Gate NEW payments and links. Withdrawals have their own stop, checked
+    ///      in _checkWithdraw.
     modifier whenNotPaused() {
         _whenNotPaused();
         _;
     }
 
     function _whenNotPaused() private view {
-        if (paused) revert Paused();
+        if (paused()) revert Paused();
     }
 
     // ─── Access modifiers ─────────────────────────────────────────────
@@ -687,18 +725,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         if (msg.sender != diamond) revert OnlyDiamond();
     }
 
-    modifier onlyOwner() {
-        _onlyOwner();
-        _;
-    }
-
-    function _onlyOwner() private view {
-        if (!isOwner[msg.sender]) revert OnlyOwner();
-    }
-
-    /// @dev Restricts an action to the single super-admin. Used for the root of
-    ///      access control: owner-set management (add/remove owners) and role
-    ///      assignment. Owners below the super-admin cannot perform these.
+    /// @dev Restricts an action to the Safe.
     modifier onlySuperAdmin() {
         _onlySuperAdmin();
         _;
@@ -708,45 +735,27 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         if (msg.sender != superAdmin) revert OnlySuperAdmin();
     }
 
-    /// @dev Any owner's EFFECTIVE tier is FINANCE (the top admin tier), so a
-    ///      single hierarchy check covers both owners and any assigned admin.
-    function _tier(address who) internal view returns (Role) {
-        return isOwner[who] ? Role.FINANCE : adminRole[who];
-    }
-
-    /// @dev Require caller's tier >= `min`. Roles are hierarchical, so gating an
-    ///      action at MANAGER also admits FINANCE and the owner. Reverts
-    ///      NotAuthorized with the required and actual tiers for a clear panel msg.
-    modifier onlyRole(Role min) {
-        _onlyRole(min);
+    /// @dev Restricts an action to the holders of one job, and the Safe.
+    modifier onlyRole(uint8 role) {
+        _onlyRole(role);
         _;
     }
 
-    function _onlyRole(Role min) private view {
-        Role have = _tier(msg.sender);
-        if (uint8(have) < uint8(min)) revert NotAuthorized(uint8(min), uint8(have));
+    function _onlyRole(uint8 role) private view {
+        if (!_has(msg.sender, role)) revert MissingRole(role);
     }
 
-    /// @notice True if `who` can perform ANY admin action (an owner or any role).
-    function isAdmin(address who) public view returns (bool) {
-        return isOwner[who] || adminRole[who] != Role.NONE;
+    /// @dev The Safe can do everything any job can.
+    function _has(address who, uint8 role) private view returns (bool) {
+        return who == superAdmin || rolesOf[who] & role != 0;
     }
 
-    /// @notice True if `who` can perform MANAGER (config) actions or higher.
-    function isManager(address who) public view returns (bool) {
-        return uint8(_tier(who)) >= uint8(Role.MANAGER);
-    }
-
-    /// @notice True if `who` can perform FINANCE (money-recovery) actions.
-    function isFinance(address who) public view returns (bool) {
-        return uint8(_tier(who)) >= uint8(Role.FINANCE);
-    }
-
-    /// @notice The role tier of `who` as a uint8 (0=NONE,1=VIEWER,2=SUPPORT,
-    ///         3=MANAGER,4=FINANCE). The owner reads as 4 (FINANCE) so a panel can
-    ///         render it uniformly, even though ownership is a higher capability.
-    function roleOf(address who) external view returns (uint8) {
-        return uint8(_tier(who));
+    /// @dev Root control may only sit on a contract. 23 bytes is the code of a
+    ///      normal wallet that has delegated itself (EIP-7702), so that is refused
+    ///      as well. That the contract really is a Safe with the right owners is
+    ///      checked by the deploy script: a chain cannot tell who a person is.
+    function _requireContract(address who) private view {
+        if (who.code.length <= 23) revert InvalidAddress();
     }
 
     // ─── Constructor ──────────────────────────────────────────────────
@@ -755,26 +764,24 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
      * @param _diamond   the p2p Diamond.
      * @param _usdc      USDC token. This contract custodies all merchant USDC
      *                   itself (internal custody) — there is no external vault.
-     * @param _owners    additional owners (each full access). The deployer is
-     *                   always the first owner.
+     * @param _safe      the super-admin: a Safe that already exists. It has full
+     *                   control from the first block; the deployer has none.
+     * @param _previous  the earlier integrators, newest first (at most 5). Given
+     *                   here so there is no moment in which a merchant frozen on an
+     *                   old contract could sign up fresh, and never changed after.
+     *                   Empty for a first deployment.
      */
-    constructor(address _diamond, address _usdc, address[] memory _owners) {
+    constructor(address _diamond, address _usdc, address _safe, address[] memory _previous) {
         if (_diamond == address(0) || _usdc == address(0)) revert InvalidAddress();
+        _requireContract(_safe);
         diamond = _diamond;
         usdc = IERC20(_usdc);
-        // Seed the deployer + any extra owners (each with full access). The
-        // deployer is ALSO the super-admin — the single unremovable root that
-        // alone manages the owner set and role assignments. Hand it off later
-        // via transferSuperAdmin (e.g. to a multisig) once deployment settles.
-        _addOwner(msg.sender);
-        superAdmin = msg.sender;
-        emit SuperAdminTransferred(address(0), msg.sender);
-        for (uint256 i = 0; i < _owners.length; i++) {
-            if (_owners[i] != address(0) && !isOwner[_owners[i]]) _addOwner(_owners[i]);
-        }
-        dailyLimit = DAILY_TX_LIMIT; // live limit starts at the default (25)
-        // Starting range: 1-25 orders a day, 1-100 USDC a sale (the old fixed
-        // values as the max). FINANCE/owners widen or narrow it any time.
+        superAdmin = _safe;
+        emit SuperAdminTransferred(address(0), _safe);
+        if (_previous.length != 0) MerchantImportLib.setPrevious(previousIntegrators, _previous);
+        dailyLimit = START_DAILY_LIMIT;
+        // Starting range: 1-25 orders a day, 1-100 USDC a sale. The Safe widens or
+        // narrows it any time.
         limitBounds = MerchantTypes.LimitBounds(
             1,
             uint64(DAILY_TX_LIMIT),
@@ -796,7 +803,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     // 0x494e520000…00 is unreadable, so this contract speaks plain ISO-4217
     // currency CODES ("INR", "BRL", "ARS", "MXN", "NGN", …):
     //
-    //   • `registerMerchant(encPayoutId, shopName, "BRL")`  ← currency as a string
+    //   • `registerMerchant(encPayoutId, shopName, "BRL", sector)` ← currency as a string
     //   • `getMerchantCurrency(addr)` → "BRL"            ← read it back as text
     //
     // Any country is supported as long as the p2p protocol has a circle for that
@@ -808,19 +815,11 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
     // ─── Carry-over from previous integrators ─────────────────────────
 
-    /// @notice SUPER-ADMIN, ONCE: the earlier integrators to carry merchants
-    ///         over from, newest first (max 5). Set once at deployment and never
-    ///         again, so the source of imported records cannot be swapped later.
-    ///         Validation and the event live in MerchantImportLib (size).
-    function setPreviousIntegrators(address[] calldata list) external onlySuperAdmin {
-        MerchantImportLib.setPrevious(previousIntegrators, list);
-    }
-
     /// @notice Copy `merchant` from a previous integrator now. Permissionless:
     ///         it only ever copies that merchant's own record from our own
     ///         earlier contracts, and it happens anyway on their first action.
     ///         Lets the app (or an admin) import ahead of time so views are
-    ///         populated. No-op if already registered here or unknown.
+    ///         populated. No-op if already registered here, or unknown and not frozen there.
     function importMerchant(address merchant) external returns (bool) {
         return MerchantImportLib.importFrom(merchants, registered, previousIntegrators, merchant);
     }
@@ -877,10 +876,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         _register(encPayoutId, shopName, currency, businessSector);
     }
 
-    /// @notice Update the caller's editable profile fields — the encrypted payout
-    ///         handle and shop name. The offramp CURRENCY is intentionally NOT
-    ///         editable: it's locked at registration because funds and in-flight
-    ///         orders are denominated in it, and changing it mid-flight could
+    /// @notice Update the caller's editable profile fields: the encrypted payout
+    ///         handle, shop name and business sector. The offramp CURRENCY is
+    ///         intentionally NOT editable: it's locked at registration because the
+    ///         merchant's cap and hold follow it, and changing it mid-flight could
     ///         route a settlement to the wrong circle. To change currency, a
     ///         merchant uses a fresh wallet/registration.
     /// @param encPayoutId New payout handle, client-side ENCRYPTED. Empty keeps the current one.
@@ -927,7 +926,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // MerchantRegistryLib — pure, no state, and out of the integrator's
         // bytecode, which is at the EIP-170 ceiling. So does the copy of the
         // profile fields into storage (writeProfile, for size); everything
-        // about custody, and every check, stays here.
+        // about custody stays here.
         MerchantRegistryLib.validateRegistration(currency, businessSector);
 
         MerchantTypes.Merchant storage m = merchants[msg.sender];
@@ -941,8 +940,8 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // go). Requiring it here instead only meant a merchant who had not
         // chosen a payout rail could not open an account at all. Requiring it
         // there means they cannot withdraw until they do, which is the real
-        // constraint. `updateProfile` still rejects an empty value, so this can
-        // be filled in later but never blanked back out.
+        // constraint. `updateProfile` keeps the old handle when it gets an empty
+        // one, so this can be filled in later but never blanked back out.
         MerchantRegistryLib.writeProfile(m, encPayoutId, shopName, businessSector, false);
         m.currency = currency;
         registered[msg.sender] = true;
@@ -956,11 +955,11 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
     // ─── IP2PIntegrator ───────────────────────────────────────────────
 
-    /// @notice Per-transaction USDC cap for a given sale currency. If the owner
+    /// @notice Per-transaction USDC cap for a merchant's REGISTERED currency. If the Safe
     ///         has set an override for this currency, that wins; otherwise India
     ///         (INR) is 50 USDC and every other market is 100 USDC. This means a
     ///         NEW country works with no contract change: it gets 100 USDC by
-    ///         default, or any owner-set amount via setPerTxCap — never a redeploy.
+    ///         default, or any amount set via setPerTxCap — never a redeploy.
     ///         View (reads the override mapping), so the UI can preview it.
     ///         Always inside the super-admin's [minCap, maxCap]: narrowing the
     ///         range takes effect at once for defaults and existing overrides.
@@ -971,18 +970,31 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     /// @notice Settlement lock (seconds) for a given currency. A per-currency
     ///         override wins; otherwise the global `settlementPeriod` applies. This
     ///         is how funds' hold time is tuned per country from the dashboard with
-    ///         no redeploy. View, so the UI can preview the exact hold. A merchant's
-    ///         lock keys off their REGISTERED currency (see _lockFor).
+    ///         no redeploy. View, so the UI can preview the hold. A merchant's lock
+    ///         keys off their REGISTERED currency, and the time a credit is actually
+    ///         free is rounded up a little (see _unlockAt).
     function lockPeriod(bytes32 currency) public view returns (uint256) {
         uint256 ov = lockPeriodOverride[currency];
         return ov != 0 ? ov : settlementPeriod;
     }
 
-    /// @dev Resolve the settlement lock for a specific merchant from their
-    ///      registered currency. Single source of truth for every credit site so
-    ///      the per-currency hold is applied uniformly (deposits AND re-credits).
-    function _lockFor(MerchantTypes.Merchant storage m) internal view returns (uint256) {
-        return lockPeriod(m.currency);
+    /// @dev When money credited to `m` NOW becomes free: the hold of the merchant's
+    ///      registered currency, rounded UP to the next step of hold/64 + 1 seconds.
+    ///      Single source of truth for every locked credit (deposits AND
+    ///      re-credits), and for the time the events report.
+    ///
+    ///      The rounding is what keeps a merchant's list of locked amounts short: at
+    ///      most 65 for one hold, however many sales they make (SettlementLib, "THE
+    ///      LIST OF BUCKETS"). It never frees money early, and adds at most one step:
+    ///      10 seconds on a 10-minute hold, 34 minutes on 36 hours, 5 h 38 min on 15
+    ///      days.
+    function _unlockAt(MerchantTypes.Merchant storage m) private view returns (uint256 t) {
+        uint256 hold = lockPeriod(m.currency);
+        uint256 step = hold / 64 + 1;
+        t = block.timestamp + hold + step - 1;
+        // Rounding, not a random number:
+        // slither-disable-next-line weak-prng
+        t -= t % step;
     }
 
     function validateOrder(
@@ -1033,7 +1045,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         if (amount > perTxCap(m.currency)) revert ExceedsPerTxCap();
 
         _rollDay(m);
-        // The merchant's own limit if a MANAGER set one, else the global one.
+        // The merchant's own limit if they have one, else the global one.
         uint256 limit = _dailyLimitOf(subject);
         if (isLinkOrder) {
             // Reserve against the day's room; counted at mark-paid.
@@ -1091,20 +1103,15 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
         // recipientAddr = the merchant's proxy (usdcThroughIntegrator =
         // false): the Diamond just sent USDC there. Pull it into this integrator,
-        // then forward it into the VAULT (custody), where it sits until the
-        // settlement bucket unlocks. The integrator never keeps the funds.
+        // which holds it until the settlement bucket unlocks.
         UserProxy(proxyAddress(subject)).transferERC20ToIntegrator(address(usdc), amount);
         _toVault(amount);
 
-        // Resolve the hold from the merchant's currency ONCE and reuse it for both
-        // the bucket and the event, so the emitted unlock always matches the credit.
-        uint256 unlockAt = block.timestamp + _lockFor(merchants[subject]);
-        _creditBucket(merchants[subject], amount, unlockAt);
-        merchants[subject].totalDeposited += amount;
+        _creditSale(orderId, subject, amount);
 
         // AUDIT FIX #4: a completed order is terminal — clear its cancel
         // bookkeeping so a later out-of-order or duplicate onOrderCancel for the
-        // SAME id is a no-op (merchant==0), exactly like the second cancel of an
+        // SAME id is a no-op (placement day 0), exactly like the second cancel of an
         // order already is. Without this, a stray cancel callback after
         // completion would wrongly decrement the merchant's daily-tx count.
         // A link order that completed WITHOUT our mark-paid (e.g. the Diamond's
@@ -1112,8 +1119,33 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         _releasePending(subject, orderPlacementDay[orderId]);
         delete orderToMerchant[orderId];
         delete orderPlacementDay[orderId];
+    }
 
-        emit OrderCompleted(orderId, subject, amount, unlockAt);
+    /// @dev The ONE place a completed sale becomes a merchant's money, shared by
+    ///      onOrderComplete and sweepStrandedBuy: take PayQR's fee, lock the rest,
+    ///      count it, announce it. So the fee is taken exactly once per order, never
+    ///      from a balance, a withdrawal or a refund, and a sale credited late looks
+    ///      the same to everyone who follows OrderCompleted.
+    ///
+    ///      The rate is the one the order was PLACED under. The fee is rounded down,
+    ///      in the merchant's favour, and is not sent anywhere: it stays here above
+    ///      `totalOwed`, where the Safe collects it with skimExcess.
+    /// @param gross The USDC this order brought in, already on this contract.
+    /// @return credited What the merchant got.
+    function _creditSale(
+        uint256 orderId,
+        address merchant,
+        uint256 gross
+    ) private returns (uint256 credited) {
+        uint256 fee = (gross * orderFeeBps[orderId]) / 10_000;
+        if (fee != 0) emit FeeTaken(orderId, merchant, fee);
+        credited = gross - fee;
+
+        MerchantTypes.Merchant storage m = merchants[merchant];
+        uint256 unlockAt = _unlockAt(m);
+        _creditBucket(m, credited, unlockAt);
+        m.totalDeposited += credited;
+        emit OrderCompleted(orderId, merchant, credited, unlockAt);
     }
 
     /// @dev A link order COMPLETED, so its "I have paid" claim was true: release
@@ -1128,10 +1160,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         }
     }
 
-    /// @notice Best-effort: releases the daily-count slot consumed in
-    ///         validateOrder. Tolerates unknown orderIds; deletes the
-    ///         orderToMerchant entry so a repeated cancellation cannot
-    ///         double-decrement.
+    /// @notice Best-effort: releases the daily-count slot (or the reservation) the
+    ///         order took. Tolerates unknown orderIds; deletes the placement day
+    ///         so a repeated cancellation cannot double-decrement.
     function onOrderCancel(uint256 orderId) external onlyDiamond nonReentrantCallback {
         // Give the link's use back. Without this a single tap that never became
         // a payment would consume the allowance permanently, and the next real
@@ -1154,20 +1185,23 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
             delete orderToLink[orderId];
         }
 
+        uint256 placedDay = orderPlacementDay[orderId];
+        // SELL, unknown, or cancelled once already — nothing (left) to release.
+        if (placedDay == 0) return;
         address merchant = orderToMerchant[orderId];
-        if (merchant == address(0)) return; // SELL or unknown — nothing to release
         MerchantTypes.Merchant storage m = merchants[merchant];
         // MED-4: only release a slot for the CURRENT day. A day-N order cancelled
         // on day N+1 must NOT decrement N+1's freshly-rolled counter (that slot
         // was never consumed today). If the day already rolled, today's count is
         // effectively 0 for the stale order, so we skip the decrement.
-        uint256 placedDay = orderPlacementDay[orderId];
         if (
             !_releasePending(merchant, placedDay) && m.lastTxDate == placedDay && m.dailyTxCount > 0
         ) {
             m.dailyTxCount--;
         }
-        delete orderToMerchant[orderId];
+        // orderToMerchant STAYS. A cancelled order can come back: p2p.me reopens and
+        // completes it after a dispute. If our completion callback then fails,
+        // sweepStrandedBuy needs to know whose money it is.
         delete orderPlacementDay[orderId];
         emit OrderCancelled(orderId, merchant);
     }
@@ -1189,13 +1223,13 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // calls the client's onCheckoutPayment (no NFT mint / price re-check), the
         // Diamond escrows real USDC equal to `total`, `totalOwed` tracks exactly
         // what is credited, and the per-tx cap (validateOrder) + settlement lock
-        // are the real bounds. A merchant can only ever place an order that debits
-        // and re-credits their OWN funds — there is no cross-merchant or pool
+        // are the real bounds. A merchant's order can only ever add to their OWN
+        // balance, out of USDC the Diamond really sent: no cross-merchant or pool
         // impact. If authoritative product pricing is ever needed, allowlist
         // `client` (or pin it) and re-verify price*quantity at completion.
         _ensureMerchant(msg.sender);
         uint256 total = _quote(client, productId, quantity);
-        orderId = _placeOrder(msg.sender, false, total, currency, circleId, pubKey);
+        orderId = _placeOrder(msg.sender, total, currency, circleId, pubKey);
     }
 
     /// @dev Price lookup shared by every order entry point. Reverts identically
@@ -1216,14 +1250,14 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      Extracted verbatim from `userPlaceOrder` so every entry point shares
     ///      one implementation and the paths cannot drift apart. `merchant` is
     ///      the account credited — `msg.sender` for the POS flow.
-    /// @param userIsProxy Who the Diamond records as `order.user`. FALSE for the
-    ///        POS flow, so the merchant's own device can still call
-    ///        `paidBuyOrder` directly and the shipped widget keeps working. TRUE
-    ///        for link orders, where the merchant is absent and only this
-    ///        contract — through their proxy — can advance the order.
+    ///
+    ///      Who the Diamond records as `order.user` follows from the caller. In the
+    ///      POS flow the merchant calls, and is the user, so their own device can
+    ///      still call `paidBuyOrder` directly and the shipped widget keeps
+    ///      working. For a link order the Router calls and the merchant is absent:
+    ///      the user is their proxy, which only this contract can speak through.
     function _placeOrder(
         address merchant,
-        bool userIsProxy,
         uint256 total,
         bytes32 currency,
         uint256 circleId,
@@ -1233,7 +1267,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // path is sponsored and pubKey is forwarded (and stored) by the Diamond.
         if (bytes(pubKey).length > MAX_PUBKEY) revert FieldTooLong();
         address proxy = _ensureProxy(merchant);
-        address orderUser = userIsProxy ? proxy : merchant;
+        address orderUser = msg.sender == merchant ? merchant : proxy;
         // recipientAddr = the merchant's proxy: with usdcThroughIntegrator =
         // false the Diamond sends USDC there at completion and
         // onOrderComplete pulls it into this contract.
@@ -1250,6 +1284,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // stale cross-day cancellation can't decrement a different day's count.
         orderToMerchant[orderId] = merchant;
         orderPlacementDay[orderId] = block.timestamp / 86400;
+        // Pin the fee now: whatever the Safe sets later, this order keeps it.
+        uint256 bps = feeBps[merchant];
+        if (bps != 0) orderFeeBps[orderId] = bps;
 
         emit OrderPlaced(orderId, merchant, total);
     }
@@ -1262,43 +1299,45 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
     /// @notice Create a shareable payment link. One sponsored transaction, the
     ///         same as every other merchant write.
-    /// @param linkId MUST be derived as keccak256(abi.encode(merchant, salt)) —
-    ///        use `computeLinkId`. A caller-chosen id is visible in the mempool
-    ///        and `LinkExists` makes collisions fatal, so a free-form id lets an
-    ///        observer front-run a merchant's creation purely to grief it.
+    ///         The link's id is made HERE, from the caller's own address and `salt`
+    ///         (PaymentLinksLib.computeLinkId).
+    /// @param salt Any number this merchant has not used before; the app picks a
+    ///        random one.
     /// @param amount Total in USDC (6dp). 0 = customer-entered, bounded at pay
     ///        time by the merchant's per-tx cap.
-    /// @param currency Pinned here so a compromised relayer cannot re-price the
-    ///        link into a different cap / lock-period regime later.
+    /// @param currency Pinned here so a compromised relayer cannot place the link's
+    ///        orders in another currency later.
     /// @param expiresAt Unix seconds; 0 = never expires.
     /// @param maxUses How many SUCCESSFUL payments this link accepts. 0 =
-    ///        unlimited. A cancelled or abandoned order releases its use, so the
-    ///        count tracks payments taken, not buttons pressed.
+    ///        unlimited. A cancelled order gives its use back: at once, or through
+    ///        releaseLinkClaim if the customer had marked it paid.
     /// @param encryptedConfig Encrypted client-side to the merchant's own relay
     ///        key. Emitted only — never stored, never read on-chain.
+    /// @return linkId The new link's id.
     function createLink(
-        bytes32 linkId,
+        uint256 salt,
         uint96 amount,
         bytes32 currency,
         uint64 expiresAt,
         uint32 maxUses,
         bytes calldata encryptedConfig
-    ) external whenNotPaused {
+    ) external whenNotPaused returns (bytes32 linkId) {
         _ensureMerchant(msg.sender);
-        PaymentLinksLib.create(
-            links,
-            merchantLinkIds,
-            linkId,
-            amount,
-            currency,
-            expiresAt,
-            maxUses,
-            _merchantView(msg.sender),
-            encryptedConfig
-        );
+        return
+            PaymentLinksLib.create(
+                links,
+                merchantLinkIds,
+                salt,
+                amount,
+                currency,
+                expiresAt,
+                maxUses,
+                _merchantView(msg.sender),
+                encryptedConfig
+            );
     }
 
-    /// @notice The link ids `owner` has created, one page at a time.
+    /// @notice The ids of `owner`'s links recorded here (made or copied), one page at a time.
     ///
     /// @dev The reverse lookup the `links` mapping cannot do. Before this, a
     ///      merchant's list came from scanning `LinkCreated` logs backwards,
@@ -1321,43 +1360,47 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         bytes32[] storage all = merchantLinkIds[owner];
         uint256 total = all.length;
         if (offset >= total) return new bytes32[](0);
-        uint256 end = offset + limit;
-        // offset + limit can only overflow with a caller-supplied limit near
-        // 2**256; clamping to total covers it without a separate check.
-        if (end > total || end < offset) end = total;
-        bytes32[] memory page = new bytes32[](end - offset);
-        for (uint256 i = offset; i < end; i++) {
-            page[i - offset] = all[i];
+        uint256 size = total - offset;
+        if (limit < size) size = limit;
+        bytes32[] memory page = new bytes32[](size);
+        for (uint256 i = 0; i < size; i++) {
+            page[i] = all[offset + i];
         }
         return page;
     }
 
-    /// @notice How many links `owner` has ever created, revoked ones included.
+    /// @notice How many links of `owner` are recorded here, revoked ones included.
     function getMerchantLinkCount(address owner) external view returns (uint256) {
         return merchantLinkIds[owner].length;
     }
 
-    /// @notice Permanently deactivate a link. Owner or admin — deliberately NOT
-    ///         the relayer, which has no authority over link lifecycle.
-    ///         "Admin" means SUPPORT tier or above (audit 2026-09 L-1) — the same
-    ///         tier that can freeze a merchant. It used to pass isOwner only, so
-    ///         a support operator answering a phishing-link report could not
-    ///         take the link down.
+    /// @notice Permanently deactivate a link. Its owner or SUPPORT — deliberately
+    ///         NOT the relayer, which has no authority over link lifecycle.
+    ///         Works for a link of the previous integrator too: it is copied here as
+    ///         revoked, so it can no longer be paid here.
     function revokeLink(bytes32 linkId) external {
-        PaymentLinksLib.revoke(links, linkId, _isSupport(msg.sender));
+        PaymentLinksLib.revoke(
+            links,
+            merchantLinkIds,
+            previousIntegrators,
+            linkId,
+            _has(msg.sender, SUPPORT)
+        );
     }
 
-    /// @notice Clear a link's false-claim strikes. Owner or admin (SUPPORT+).
+    /// @notice Clear a link's false-claim strikes. Its owner or SUPPORT.
     function resetLinkStrikes(bytes32 linkId) external {
-        PaymentLinksLib.resetStrikes(links, linkId, _isSupport(msg.sender));
+        PaymentLinksLib.resetStrikes(
+            links,
+            merchantLinkIds,
+            previousIntegrators,
+            linkId,
+            _has(msg.sender, SUPPORT)
+        );
     }
 
-    function _isSupport(address who) internal view returns (bool) {
-        return uint8(_tier(who)) >= uint8(Role.SUPPORT);
-    }
-
-    /// @dev The merchant-side facts the link rules need, read once and handed to
-    ///      the library so it never has to know this contract's storage layout.
+    /// @dev The merchant-side facts that creating a link needs, read once and handed
+    ///      to the library (isLinkActive hands over the storage itself instead).
     ///      The cap is keyed off the merchant's REGISTERED currency, matching
     ///      what `validateOrder` enforces at pay time (audit MED).
     function _merchantView(
@@ -1380,12 +1423,15 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     /// those require `msg.sender` to be the merchant, and the relayer is never a
     /// registered merchant.
     ///
-    /// Places with the merchant's PROXY as `order.user` (`userIsProxy = true`).
+    /// Places with the merchant's PROXY as `order.user` (see _placeOrder).
     /// That is what makes the payment completable at all: the Diamond gates
     /// `paidBuyOrder` on `order.user`, and the merchant is absent by
     /// construction, so only this contract — speaking through their proxy — can
     /// advance the order. `validateOrder` resolves the proxy back to the
     /// merchant, so the per-tx cap, daily count and freeze switch still apply.
+    ///
+    /// A link made on the previous integrator is paid here too: its first payment
+    /// copies the link and, if needed, moves the merchant (frozen flag included).
     function relayerPlaceOrder(
         bytes32 linkId,
         address client,
@@ -1401,9 +1447,17 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         uint256 total = _quote(client, productId, quantity);
         // Validates status / expiry / uses / currency / amount and consumes one
         // use BEFORE the external call (CEI).
-        (address merchant, ) = PaymentLinksLib.consume(links, linkId, currency, total);
+        (address merchant, ) = PaymentLinksLib.consume(
+            links,
+            merchantLinkIds,
+            previousIntegrators,
+            linkId,
+            currency,
+            total
+        );
+        _ensureMerchant(merchant);
 
-        orderId = _placeOrder(merchant, true, total, currency, circleId, pubKey);
+        orderId = _placeOrder(merchant, total, currency, circleId, pubKey);
         orderToLink[orderId] = linkId;
         // PENDING until marked paid: it holds a reservation (taken in
         // validateOrder), not a counted slot.
@@ -1415,7 +1469,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///
     /// The Diamond accepts `paidBuyOrder` only from `order.user`. For a link
     /// order that is the merchant's proxy, which only this contract can drive —
-    /// so without this function a link payment can never leave PLACED, and the
+    /// so without this function a link payment can never reach PAID, and the
     /// customer's fiat is stranded.
     ///
     /// `orderToLink` binds the order to the link the caller names, so a
@@ -1426,16 +1480,16 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///
     /// Takes a provisional strike, released in `onOrderComplete` when the claim
     /// proves true. A marked-then-cancelled order therefore leaves exactly one
-    /// permanent strike, with no extra per-order storage.
+    /// strike (until resetLinkStrikes), with no extra per-order storage.
     /// @dev Gated by NEITHER `whenNotPaused` NOR `linkOrdersEnabled`, and that
     ///      is deliberate. Both switches exist to stop NEW activity; this call
     ///      finishes activity already in flight. A customer whose bank transfer
     ///      has already left cannot un-send it, so refusing them here strands
     ///      real money: the LP holds the fiat, the order expires, and nobody
     ///      present can explain it. `pause()`'s own documentation says in-flight
-    ///      completion keeps working, `linkOrdersEnabled` describes itself as a
-    ///      switch for placement only, and the POS path does not pause-gate
-    ///      `paidBuyOrder` either. The code now matches all three.
+    ///      completion keeps working, `linkOrdersEnabled` leaves "I have paid"
+    ///      alone on purpose, and the POS path does not pause-gate `paidBuyOrder`
+    ///      either. The code now matches all three.
     function relayerMarkPaid(bytes32 linkId, uint256 orderId) external nonReentrant {
         // Forward FIRST. `_relayForward` is what proves this order actually came
         // from this link; taking the strike before that check let a bogus orderId
@@ -1455,7 +1509,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
             }
         }
 
-        // Take the daily slot now (audit 2026-09 M-1) — placement only checked
+        // Take the daily slot now (audit 2026-09 M-1): placement only reserved
         // it. Deliberately NOT a revert at the limit: the customer's money has
         // already left their bank, and refusing the claim would strand it. The
         // limit is enforced at placement, so it can only be exceeded by orders
@@ -1529,9 +1583,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      link order is the merchant's proxy: this is the one route to it.
     ///
     ///      Not `_relayForward`: a dispute is for a CANCELLED order, and
-    ///      cancellation deletes `orderToLink`. The Router's own record matches
-    ///      order and link instead, and the Diamond refuses any proxy but the
-    ///      order's own.
+    ///      `orderToLink` is gone by then if the order was never marked paid or its
+    ///      claim was released. The Router's own record matches order and link
+    ///      instead, and the Diamond refuses any proxy but the order's own.
     ///
     ///      A merchant RAISE only from MERCHANT_DISPUTE_DELAY after placement:
     ///      the Diamond takes one dispute per order, and the customer — who can
@@ -1562,10 +1616,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
                 block.timestamp < _diamondOrder(orderId).placedTimestamp + MERCHANT_DISPUTE_DELAY
             ) revert DisputeTooEarly();
         }
-        // Link orders only. A fiat withdrawal (SELL) is also owned by the
-        // merchant's proxy, and the Diamond would accept a dispute on it — but a
-        // won one refunds to the proxy with no path back to the merchant
-        // (review #118, finding 1). Withdrawal records are never deleted.
+        // Link orders only (review #118, finding 1). A fiat withdrawal (SELL) is also
+        // owned by the merchant's proxy, so the Diamond would accept a dispute on it.
+        // If p2p.me gives a payout back, FINANCE collects it with adminForceSettle
+        // (_openWithdrawal). Withdrawal records are never deleted.
         if (withdrawals[orderId].merchant != address(0)) revert NotALinkOrder();
         _viaProxy(
             merchant,
@@ -1590,44 +1644,51 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      completes the order with the binding already gone, so the merchant
     ///      is credited but the link reads one use fewer and keeps the strike:
     ///      a single-use link could take one more payment. It needs a manual
-    ///      admin action past p2p.me's window; support corrects the link (revoke
-    ///      and recreate) when it happens. Likewise a dispute nobody ever
+    ///      admin action past p2p.me's window; support then revokes the link and
+    ///      the merchant makes a new one. Likewise a dispute nobody ever
     ///      settles keeps holding the use; the merchant can revoke the link.
     function releaseLinkClaim(uint256 orderId) external {
         bytes32 linkId = orderToLink[orderId];
         if (linkId == bytes32(0)) revert LinkNotFound();
-        IOrderFlow.OrderView memory o = _diamondOrder(orderId);
+        SettlementLib.OrderFacts memory o = _diamondOrder(orderId);
         if (
             o.status != STATUS_CANCELLED ||
-            block.timestamp < o.placedTimestamp + DISPUTE_WINDOW ||
-            o.disputeInfo.status == DISPUTE_OPEN
+            block.timestamp <= o.placedTimestamp + DISPUTE_WINDOW ||
+            o.disputeStatus == DISPUTE_OPEN
         ) revert ClaimStillDisputable();
         PaymentLinksLib.PaymentLink storage cl = links[linkId];
         if (cl.uses != 0) cl.uses--;
         delete orderToLink[orderId];
     }
 
-    /// @dev The Diamond's record of `orderId`. One call site for every read of
-    ///      it: each inline external call carries its own encode/decode code.
-    function _diamondOrder(uint256 orderId) private view returns (IOrderFlow.OrderView memory) {
-        return IOrderFlow(diamond).getOrdersById(orderId);
+    /// @dev The Diamond's record of `orderId`, reduced to the six values used here.
+    ///      One call site for every read of it, and the large record is decoded in
+    ///      SettlementLib: both for size.
+    function _diamondOrder(uint256 orderId) private view returns (SettlementLib.OrderFacts memory) {
+        return SettlementLib.orderFacts(diamond, orderId);
     }
 
     /// @notice Whether a link can be paid right now — the pay page's precheck.
+    ///         Also right for a link of the previous integrator that has not been
+    ///         paid here yet, and for a merchant who has not moved yet.
     function isLinkActive(bytes32 linkId) external view returns (bool) {
-        address owner = links[linkId].owner;
-        if (owner == address(0)) return false;
         return
+            linkOrdersEnabled &&
+            !paused() &&
             PaymentLinksLib.isActive(
                 links,
-                linkId,
-                paused,
-                linkOrdersEnabled,
-                _merchantView(owner)
+                previousIntegrators,
+                merchants,
+                registered,
+                perTxCapOverride,
+                limitBounds,
+                linkId
             );
     }
 
-    /// @notice Full link record for the pay page and the merchant's list.
+    /// @notice Full link record for the pay page and the merchant's list. A link of
+    ///         the previous integrator is read live from there until it is copied
+    ///         here; its strikes start again at 0.
     function getLink(
         bytes32 linkId
     )
@@ -1644,15 +1705,27 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
             uint16 strikes
         )
     {
-        PaymentLinksLib.PaymentLink storage l = links[linkId];
-        if (l.owner == address(0)) revert LinkNotFound();
-        return (l.owner, l.amount, l.currency, l.expiresAt, l.maxUses, l.status, l.uses, l.strikes);
+        PaymentLinksLib.PaymentLink memory rec = PaymentLinksLib.read(
+            links,
+            previousIntegrators,
+            linkId
+        );
+        return (
+            rec.owner,
+            rec.amount,
+            rec.currency,
+            rec.expiresAt,
+            rec.maxUses,
+            rec.status,
+            rec.uses,
+            rec.strikes
+        );
     }
 
-    /// @notice Stop or resume link orders. Does NOT affect the relayer's
-    ///         unrelated keeper duties (`deliverFiatPayout`), so merchant
-    ///         withdrawals keep working while link orders are halted.
-    function setLinkOrdersEnabled(bool enabled) external onlyRole(Role.MANAGER) {
+    /// @notice Safe only: stop or resume link orders. Counter sales and withdrawals
+    ///         keep working while link orders are halted, and customers can still
+    ///         mark an order in flight as paid (but not cancel it).
+    function setLinkOrdersEnabled(bool enabled) external onlySuperAdmin {
         linkOrdersEnabled = enabled;
         emit LinkOrdersEnabledSet(enabled);
     }
@@ -1673,7 +1746,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         uint256 circleId,
         string calldata pubKey,
         string calldata /* payoutOverride */
-    ) external whenNotPaused nonReentrant returns (uint256 orderId) {
+    ) external nonReentrant returns (uint256 orderId) {
         MerchantTypes.Merchant storage m = _checkWithdraw(amount);
         return _withdrawFiat(m, amount, circleId, m.currency, pubKey);
     }
@@ -1684,18 +1757,18 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         BRL payment) as that currency. Generic: the currency + payout are
     ///         caller-supplied; the contract enforces only that funds are the
     ///         merchant's own (per-merchant escrow + balance cap) and that the
-    ///         Diamond accepts the currency/circle pair (else it reverts safely
-    ///         and the USDC is recoverable via reconcileWithdrawal).
+    ///         Diamond accepts the currency/circle pair (else the whole call reverts
+    ///         and no USDC has moved).
     /// @param currency The offramp currency (bytes32, e.g. "INR"|"BRL"). Non-zero.
-    /// @param pubKey   Relay public key (secp256k1) — the Diamond stores it on the
-    ///        SELL order so the LP can encrypt the payout to it. The actual payout
-    ///        handle is delivered later via `deliverFiatPayout`, NOT here.
+    /// @param pubKey   Relay public key (secp256k1), which the Diamond stores on the
+    ///        SELL order. The actual payout handle is delivered later, encrypted for
+    ///        the LP, via `deliverFiatPayout`, NOT here.
     function withdrawFiatIn(
         uint256 amount,
         uint256 circleId,
         bytes32 currency,
         string calldata pubKey
-    ) external whenNotPaused nonReentrant returns (uint256 orderId) {
+    ) external nonReentrant returns (uint256 orderId) {
         if (currency == bytes32(0)) revert InvalidCurrency();
         if (bytes(pubKey).length == 0) revert InvalidAddress();
         MerchantTypes.Merchant storage m = _checkWithdraw(amount);
@@ -1707,9 +1780,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      isolation, balance debit, serialization, escrow tracking — is
     ///      identical and currency-independent.
     /// @param pubKey The merchant's relay public key (secp256k1, the same
-    ///        identity used for BUY). The Diamond stores this on the SELL order
-    ///        and the LP encrypts the payout to it; the actual payout handle is
-    ///        delivered later, encrypted, via `deliverFiatPayout`. This field is
+    ///        identity used for BUY). The Diamond stores this on the SELL order.
+    ///        The actual payout handle is delivered later, encrypted to the LP's
+    ///        key and not to this one, via `deliverFiatPayout`. This field is
     ///        NOT the payout id — passing a plain UPI/PIX string here makes the
     ///        LP reject the order ("invalid user pubkey").
     function _withdrawFiat(
@@ -1737,15 +1810,15 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         if (bytes(pubKey).length == 0) revert InvalidAddress(); // need a real relay key
         if (bytes(pubKey).length > MAX_PUBKEY) revert FieldTooLong();
         // MED-1: serialize a merchant's fiat withdrawals. The merchant has ONE
-        // proxy, so two concurrent SELLs would commingle principals on it and a
-        // per-order top-up/reconcile (which key off the proxy's aggregate
-        // balance) could pay one order's fee out of another's escrow.
+        // proxy, so two concurrent SELLs would commingle principals on it and the
+        // recovery of one (which takes up to its own cap from whatever the proxy
+        // holds) could take the other's escrow.
         if (m.inFlightWithdrawals != 0) revert WithdrawalInFlight();
         _deductUnlocked(m, amount);
 
         // Per-merchant proxy: funds for THIS merchant's SELL sit only on the
         // merchant's own proxy, never commingled with other merchants'. The
-        // principal comes OUT OF THE VAULT to the proxy for the SELL placement.
+        // principal leaves this contract for the proxy at the SELL placement.
         address merchantProxy = _ensureProxy(m.merchantAddr);
         _vaultPull(merchantProxy, amount);
         // userPubKey = the relay pubkey (NOT the payout). The payout/UPI is set
@@ -1759,14 +1832,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         _sellPlacement = false;
         orderId = abi.decode(result, (uint256));
 
-        withdrawals[orderId] = PendingWithdrawal({
-            merchant: m.merchantAddr,
-            amount: amount,
-            settled: false,
-            upiDelivered: false,
-            feeAdvanced: 0,
-            slotFreed: false
-        });
+        // The rest of the record starts at zero: the Diamond gives every order a new id.
+        PendingWithdrawal storage w = withdrawals[orderId];
+        w.merchant = m.merchantAddr;
+        w.amount = amount;
         m.inFlightWithdrawals++;
 
         emit WithdrawalFiat(m.merchantAddr, orderId, currency, amount);
@@ -1776,7 +1845,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         order, the Diamond pulls `actualUsdtAmount` (= principal + fee)
     ///         from the merchant proxy via transferFrom during setSellOrderUpi.
     ///         The proxy was funded with principal-only at withdrawFiat, so this
-    ///         tops it up by the FEE from the integrator's USDC, grants the
+    ///         tops it up by the FEE from the merchant's free balance, grants the
     ///         allowance, and calls setSellOrderUpi so the Diamond can pull and
     ///         settle. Without this the Diamond auto-cancels the SELL (the
     ///         "fee bug"). Currency-agnostic — works for any offramp.
@@ -1785,25 +1854,24 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         `encPayout` is the payout payload the LP decrypts — if any caller
     ///         could supply it, an attacker could front-run the real merchant,
     ///         mark upiDelivered with a bogus/attacker payload, brick the fiat
-    ///         channel (owner-only recovery), and burn the merchant's fee. Only
-    ///         the recorded merchant or an owner may deliver (the relayer was
-    ///         removed from this list in audit 2026-09 H-1).
-    /// @param encPayout The Diamond-encrypted payout payload for this order
+    ///         channel (FINANCE-only recovery), and burn the merchant's fee. Only
+    ///         the recorded merchant may deliver — not the relayer (removed in audit
+    ///         2026-09 H-1), and since V4 nobody else at all, the Safe included.
+    /// @param encPayout The payout payload for this order, encrypted for the LP
     ///        (built off-chain from the order's pubkey + the merchant's saved
     ///        payout id), same as the BUY flow supplies a pubkey.
     function deliverFiatPayout(uint256 orderId, string calldata encPayout) external nonReentrant {
         PendingWithdrawal storage w = withdrawals[orderId];
         if (w.merchant == address(0)) revert WithdrawalNotFound();
-        // Only the merchant or an owner (audit 2026-09 H-1). The caller supplies
-        // `encPayout`, which is what the LP decrypts to learn where the fiat
-        // goes — so this must not be delegable to a relayer key.
-        if (msg.sender != w.merchant && !isOwner[msg.sender]) revert OnlyOwner();
+        // The merchant only. The caller supplies `encPayout`, which is what the LP
+        // decrypts to learn where the fiat goes, so nobody else may ever supply it.
+        if (msg.sender != w.merchant) revert OnlyMerchant();
         if (w.settled) revert WithdrawalAlreadySettled();
         if (w.upiDelivered) revert WithdrawalAlreadySettled();
 
         // HIGH-2: a frozen merchant's in-flight withdrawal must not settle.
-        // Freeze is the only fraud kill-switch, so this permissionless step has
-        // to honour it just like the withdraw entry point does.
+        // Freeze is the fraud kill-switch, so this step has to honour it just
+        // like the withdraw entry point does.
         MerchantTypes.Merchant storage m = merchants[w.merchant];
         if (m.isFrozen) revert MerchantIsFrozen();
 
@@ -1818,17 +1886,17 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // AUDIT FIX #1 (trust-boundary guard): the Diamond documents
         // actualUsdtAmount as principal + fee, so it must be >= the principal we
         // escrowed (`w.amount`). If it ever reports LESS (a re-price / partial
-        // fill / fee-model change), do NOT proceed: the proxy holds `w.amount` but
-        // we'd grant an allowance of only `needed`, stranding the (w.amount-needed)
-        // surplus on the proxy while totalOwed already dropped by the full
-        // principal — with no reconcile/finalize path to recover it. Revert
-        // instead so the mismatch surfaces loudly rather than silently losing the
-        // merchant's funds. Recoverable afterwards via the CANCELLED paths.
+        // fill / fee-model change), do NOT proceed: the merchant would be paid for
+        // less than they asked, and the Diamond would be breaking its own documented
+        // rule. finalizeWithdrawal would give the unused rest back, but a payout
+        // that is not what was ordered must not go out at all. Revert instead so the
+        // mismatch surfaces loudly. The principal stays on the proxy, recoverable
+        // afterwards via the CANCELLED paths.
         if (needed < w.amount) revert OfframpFeeNotReady();
 
         // AUDIT (retry double-debit guard): only an ACCEPTED SELL is deliverable.
-        // After a Diamond auto-cancel we roll back `upiDelivered` (below) so
-        // reconcile can run — but that also re-opens this function for the same
+        // After a Diamond auto-cancel we roll back `upiDelivered` (below), because
+        // nothing was delivered. That also re-opens this function for the same
         // orderId. Without this check a redundant retry against the now-CANCELLED
         // order would debit the merchant's fee a SECOND time (and overwrite
         // `feeAdvanced`, so reconcile could only ever re-credit one of them),
@@ -1871,9 +1939,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
         // Grant the Diamond an allowance of exactly `needed` and call
         // setSellOrderUpi. UserProxy.execute does NOT auto-sweep the USDC
-        // remainder; any surplus left on the proxy is recovered later by
-        // reconcileWithdrawal (which re-sweeps this order's own capped amount).
+        // remainder; what this order leaves on the proxy comes back when it is
+        // closed (finalizeWithdrawal, or reconcileWithdrawal after a cancel).
         bytes memory data = abi.encodeCall(IOrderFlow.setSellOrderUpi, (orderId, encPayout, 0));
+        uint256 held = usdc.balanceOf(merchantProxy);
         UserProxy(merchantProxy).execute(diamond, data, address(usdc), needed);
 
         // #2 (event integrity vs the real Diamond): the live OrderFlowFacet wraps
@@ -1882,7 +1951,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // So a returned `execute` is not proof of delivery. Read the order status
         // back: only latch upiDelivered / emit WithdrawalUpiDelivered when the
         // Diamond actually moved the order to PAID. If it auto-cancelled, roll the
-        // latch back so reconcileWithdrawal can make the merchant whole and the
+        // latch back so reconcileWithdrawal treats it as never delivered, and the
         // event stream never reports a delivery that didn't happen.
         uint8 postStatus = _diamondOrder(orderId).status;
         // COMPLETED counts as delivered too: a Diamond that settles in the same
@@ -1890,10 +1959,11 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // (the M-2 revert below) would make the withdrawal undeliverable
         // forever. finalizeWithdrawal then closes it out as usual.
         if (postStatus == STATUS_PAID || postStatus == STATUS_COMPLETED) {
+            w.taken = held - usdc.balanceOf(merchantProxy);
             emit WithdrawalUpiDelivered(orderId, needed);
         } else if (postStatus == STATUS_CANCELLED) {
-            // Not delivered — undo the optimistic replay latch. The order is now
-            // (auto-)cancelled; the refund lands on the proxy and is recovered by
+            // Not delivered: undo the optimistic replay latch. The order is now
+            // (auto-)cancelled; its USDC is on the proxy and is recovered by
             // reconcileWithdrawal, which re-credits the merchant.
             w.upiDelivered = false;
         } else {
@@ -1908,7 +1978,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
     /// @notice Withdraw unlocked USDC straight to the merchant's wallet.
     ///         Funds are custodied in this contract and transferred to the merchant.
-    function withdrawUSDC(uint256 amount) external whenNotPaused nonReentrant {
+    function withdrawUSDC(uint256 amount) external nonReentrant {
         MerchantTypes.Merchant storage m = _checkWithdraw(amount);
         _deductUnlocked(m, amount);
 
@@ -1917,7 +1987,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         emit WithdrawalUSDC(msg.sender, amount);
     }
 
-    /// @notice Recover an INR withdrawal whose SELL order the Diamond
+    /// @notice Recover a fiat withdrawal whose SELL order the Diamond
     ///         cancelled WITHOUT the merchant receiving fiat. Reads the
     ///         authoritative order from the Diamond (not a caller argument),
     ///         sweeps the refunded USDC off the MERCHANT'S OWN proxy, and
@@ -1929,7 +1999,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         is exact — no other merchant's parked funds can be swept; and
     ///         (2) we refuse to re-credit an order that shows evidence of fiat
     ///         delivery (an open/closed dispute), which would otherwise let a
-    ///         merchant keep the INR AND reclaim USDC.
+    ///         merchant keep the fiat AND reclaim USDC.
     /// @notice Recover a fiat withdrawal whose SELL the Diamond CANCELLED. This
     ///         covers BOTH the never-accepted (PLACED→CANCELLED) case AND the
     ///         accepted-then-clawed-back (PAID→CANCELLED) case — in the latter
@@ -1944,74 +2014,69 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         did not refund the proxy, so proxyBal ≈ 0 and the re-credit is 0 —
     ///         the merchant cannot reclaim USDC they already converted to fiat.
     function reconcileWithdrawal(uint256 orderId) external nonReentrant {
-        PendingWithdrawal storage w = withdrawals[orderId];
-        if (w.merchant == address(0)) revert UnknownWithdrawal();
-        if (w.settled) revert WithdrawalAlreadySettled();
+        (PendingWithdrawal storage w, MerchantTypes.Merchant storage m) = _openWithdrawal(orderId);
 
-        IOrderFlow.OrderView memory order = _diamondOrder(orderId);
+        SettlementLib.OrderFacts memory order = _diamondOrder(orderId);
         if (order.status != STATUS_CANCELLED) revert WithdrawalNotCancellable();
         // Refuse on any recorded dispute — a disputed order may have had fiat
         // delivered; leave those to off-chain/admin resolution.
-        if (order.disputeInfo.status != 0 || order.disputeInfo.raisedBy != 0)
+        if (order.disputeStatus != 0 || order.disputeRaisedBy != 0)
             revert WithdrawalNotCancellable();
 
         w.settled = true;
-        MerchantTypes.Merchant storage m = merchants[w.merchant];
-        _releaseSlot(w, m); // idempotent — may already be freed by adminForceUnwedge
+        _releaseSlot(w, m); // idempotent: it can have been closed before
 
         // Sweep only THIS order's own capped amount (M-1) — see _recoverWithdrawal.
         //
         // AUDIT NOTE (informational): if the Diamond keeps the offramp fee on a
-        // clawback (refunds principal only, not principal+fee), proxyBal is short
-        // of owedBack and the merchant is not re-credited that fee — the CORRECT
+        // clawback (refunds principal only, not principal+fee), the proxy holds less
+        // than was put in and the merchant is not re-credited that fee: the CORRECT
         // outcome, the fee was genuinely spent on the offramp attempt. If instead
-        // the Diamond refunds principal+fee, proxyBal covers owedBack and the full
+        // the Diamond refunds principal+fee, the proxy covers all of it and the full
         // amount is re-credited. The cap self-adjusts to whatever the Diamond did.
         //
         // Re-lock under a fresh settlement window when the SELL had reached PAID
         // (fiat attempted) OR the merchant is FROZEN — a frozen account must not
         // get instantly-spendable funds back (mirrors adminAbortWithdrawal's
         // intent), otherwise this permissionless path would undermine the freeze.
-        // Only the clean never-accepted, not-frozen case unlocks immediately.
+        // Only the never-delivered, not-frozen case unlocks immediately.
         uint256 recredit = _recoverWithdrawal(
             w,
             m,
-            (w.upiDelivered || m.isFrozen) ? block.timestamp + _lockFor(m) : block.timestamp - 1
+            (w.upiDelivered || m.isFrozen) ? _unlockAt(m) : block.timestamp - 1,
+            false
         );
 
         emit WithdrawalReconciled(w.merchant, orderId, recredit);
     }
 
-    /// @notice Mark an INR withdrawal as successfully completed (frees the
+    /// @notice Mark a fiat withdrawal as successfully completed (frees the
     ///         tracking slot). Permissionless; only flips a withdrawal whose
     ///         Diamond status is COMPLETED, so it cannot be abused to block
     ///         a legitimate reconciliation.
     ///
     ///         AUDIT LOW (stranded proxy leftover): a COMPLETED SELL normally
-    ///         leaves the proxy empty (the Diamond pulled the full principal+fee
-    ///         allowance). If the Diamond ever pulls LESS than granted, the
-    ///         remainder would strand on the proxy — the merchant can't sweep USDC
-    ///         and no other path targets a completed order. So finalize also sweeps
-    ///         the proxy and re-credits the merchant, capped by the SAME structural
-    ///         guard as every recovery path: min(what physically remains, what this
-    ///         order debited). One-in-flight serialization makes the proxy balance
-    ///         attributable to exactly this order. Re-locked under a fresh
-    ///         settlement window (fiat was delivered — mirror the reconcile rule).
+    ///         leaves nothing of its own on the proxy (the Diamond pulled the full
+    ///         principal+fee allowance). If the Diamond pulled LESS than granted,
+    ///         finalize gives the rest back: exactly what was put in minus what the
+    ///         Diamond took (`taken`) and what came back before, so the whole
+    ///         principal if the Diamond completed the order without ever taking
+    ///         it. Anything else on the proxy is not this payout's: a stranded sale
+    ///         stays there for sweepStrandedBuy. Re-locked under a fresh settlement
+    ///         window (fiat was delivered — mirror the reconcile rule).
+    ///
+    ///         This is not always the end: p2p.me can still reverse a COMPLETED payout,
+    ///         or its insurance can pay for it (_openWithdrawal).
     function finalizeWithdrawal(uint256 orderId) external nonReentrant {
-        PendingWithdrawal storage w = withdrawals[orderId];
-        if (w.merchant == address(0)) revert UnknownWithdrawal();
-        if (w.settled) revert WithdrawalAlreadySettled();
+        (PendingWithdrawal storage w, MerchantTypes.Merchant storage m) = _openWithdrawal(orderId);
+        if (w.settled) revert WithdrawalAlreadySettled(); // it completes once
         uint8 status = _diamondOrder(orderId).status;
         if (status != STATUS_COMPLETED) revert WithdrawalNotCancellable();
         w.settled = true;
-        MerchantTypes.Merchant storage m = merchants[w.merchant];
-        _releaseSlot(w, m); // idempotent — may already be freed by adminForceUnwedge
+        _releaseSlot(w, m);
 
-        // M-1: sweep only this order's own capped amount (min(owedBack, proxyBal)),
-        // never the whole proxy balance — any co-resident funds (a stranded BUY, or
-        // another order's leftover) stay on the proxy for their own recovery path.
         // A zero recredit credits nothing (SettlementLib.creditBucket no-ops on 0).
-        uint256 recredit = _recoverWithdrawal(w, m, block.timestamp + _lockFor(m));
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), true);
         // #4: emit unconditionally — the clean (proxy-empty) COMPLETED case still
         // flips w.settled and frees the in-flight slot, a state change the backend
         // must be able to observe. recredit is 0 on the clean path.
@@ -2022,7 +2087,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         leaving the customer's USDC stranded on the merchant's proxy and the
     ///         merchant uncredited (audit Finding 1). The Diamond finalises a BUY
     ///         protocol-side even if the integrator callback reverts (its callback
-    ///         is wrapped in try/catch), and no other path sweeps a BUY proxy — so
+    ///         is wrapped in try/catch), and no other path credits a sale late. So
     ///         without this those funds would sit unrecoverable (UserProxy.sweepERC20
     ///         blocks USDC, so the merchant can't self-rescue). This sweeps the
     ///         stranded USDC into custody and credits the merchant, so the money the
@@ -2039,33 +2104,34 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///             USDC cannot inflate the credit beyond the order's real value, and
     ///             nothing is credited that wasn't swept in.
     ///           • `recipientAddr` must be this merchant's proxy, tying the swept
-    ///             funds to exactly this order. Credited under a fresh settlement lock
-    ///             (like a normal deposit). Idempotent: it sets orderCompleted so a
-    ///             second call reverts.
-    ///         Callable by the merchant or an owner — both act for the merchant,
-    ///         who is the sole beneficiary.
+    ///             funds to exactly this order. Credited like a normal deposit: the
+    ///             order's own fee, a fresh settlement lock. Idempotent: it sets
+    ///             orderCompleted so a second call reverts.
+    ///         Callable by ANYONE while the whole sale is on the proxy: the merchant is
+    ///         the sole beneficiary, and a failed callback should not have to wait for
+    ///         them. If less is there, only the merchant or the Safe can close the order
+    ///         with what is left. Works for an order that was cancelled first and
+    ///         completed later, too (see onOrderCancel).
     /// @param orderId The COMPLETED BUY order whose funds are stranded on the proxy.
     function sweepStrandedBuy(uint256 orderId) external nonReentrant {
         address merchant = orderToMerchant[orderId];
         // orderToMerchant is set for BUYs at placement and DELETED on a successful
-        // completion; a reverted completion leaves it set. Zero ⇒ not a recoverable
-        // stranded BUY (never placed here, or already cleanly completed).
+        // completion; a cancel or a reverted completion leaves it set. Zero ⇒ not a
+        // recoverable stranded BUY (never placed here, or already cleanly completed).
         if (merchant == address(0)) revert UnknownWithdrawal();
         if (orderCompleted[orderId]) revert WithdrawalAlreadySettled();
-        // Authorization: merchant / owner (mirrors deliverFiatPayout).
-        if (msg.sender != merchant && !isOwner[msg.sender]) revert OnlyOwner();
 
         // The Diamond must report this BUY COMPLETED — proof it really sent the
         // funds and finalised. Anything else is not a stranded-completion case.
-        IOrderFlow.OrderView memory order = _diamondOrder(orderId);
+        SettlementLib.OrderFacts memory order = _diamondOrder(orderId);
         if (order.status != STATUS_COMPLETED) revert WithdrawalNotCancellable();
 
         MerchantTypes.Merchant storage m = merchants[merchant];
-        // M-1 (belt-and-suspenders serialization): refuse while a SELL withdrawal is
-        // in flight. An in-flight withdrawal parks its principal on this same shared
-        // proxy; combined with the capped-sweep fix below either alone prevents the
-        // cross-order absorption, but the gate also keeps the proxy balance
-        // attributable to exactly one order for the strongest invariant.
+        // M-1 (serialization): refuse while a SELL withdrawal is in flight. An
+        // in-flight withdrawal parks its principal on this same shared proxy. The
+        // capped sweep below protects it only while the whole sale is there: if less
+        // is left of the sale, it would take the missing part from that principal.
+        // This gate keeps an in-flight payout's principal out of a sale's recovery.
         if (m.inFlightWithdrawals != 0) revert WithdrawalInFlight();
 
         address merchantProxy = _ensureProxy(merchant);
@@ -2074,7 +2140,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         if (order.recipientAddr != merchantProxy) revert InvalidAddress();
 
         // Mark processed BEFORE the external sweep (CEI) — a revert rolls it back so
-        // a legitimate retry still works; success makes a second call a no-op.
+        // a legitimate retry still works; after success a second call reverts.
         orderCompleted[orderId] = true;
         _releasePending(merchant, orderPlacementDay[orderId]);
         delete orderToMerchant[orderId];
@@ -2085,25 +2151,25 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
         uint256 proxyBal = usdc.balanceOf(merchantProxy);
         if (proxyBal == 0) revert NothingToWithdraw(); // nothing stranded to recover
+        if (proxyBal < order.amount && msg.sender != merchant) _onlySuperAdmin();
 
         // M-1: sweep only this order's own capped amount, never the whole proxy.
         // Structural cap: credit at most the order's real amount, and never more
-        // than what was physically on the proxy. Sweeping exactly `credit` (== the
-        // re-credit) leaves any co-resident funds on the proxy for their own path,
-        // so one order's recovery can never absorb another's into surplus.
-        uint256 credit = _sweepCapped(merchantProxy, order.amount, proxyBal);
+        // than what was physically on the proxy. Sweeping exactly what is recorded
+        // leaves any co-resident funds on the proxy for their own path, so one
+        // order's recovery can never absorb another's into surplus.
+        uint256 swept = _sweepCapped(merchantProxy, order.amount, proxyBal);
 
-        // Locked under a fresh settlement window, exactly like a normal on-time
-        // completion would have been.
-        _creditBucket(m, credit, block.timestamp + _lockFor(m));
-        m.totalDeposited += credit;
-
-        emit StrandedBuyRecovered(orderId, merchant, credit);
+        // Fee and lock exactly as a normal on-time completion would have had.
+        emit StrandedBuyRecovered(orderId, merchant, _creditSale(orderId, merchant, swept));
     }
 
     function _checkWithdraw(
         uint256 amount
     ) internal view returns (MerchantTypes.Merchant storage m) {
+        // The Safe's withdrawal stop. The one check all three withdraw functions
+        // share; a pause of new payments never reaches here.
+        if (block.timestamp < withdrawalsStoppedUntil) revert WithdrawalsStopped();
         // No import here: a merchant never imported has no balance on this
         // contract, so there is nothing a withdrawal could take.
         if (!registered[msg.sender]) revert NotRegistered();
@@ -2112,11 +2178,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         if (amount == 0) revert NothingToWithdraw();
     }
 
-    /// @dev Append an unlocked/locked bucket, compacting fully-spent buckets
-    ///      first so the array stays bounded by MAX_BUCKETS. Coalesces a new
-    ///      credit into an existing bucket with the SAME unlock timestamp so a
-    ///      merchant's live-bucket count cannot grow without bound (and the
-    ///      credit path can never revert at the cap and strand a deposit).
+    /// @dev Adds `amount` to the merchant's balance, free after `unlockTimestamp`.
+    ///      A credit never fails, however full the merchant's list is (SettlementLib,
+    ///      "THE LIST OF BUCKETS").
     function _creditBucket(
         MerchantTypes.Merchant storage m,
         uint256 amount,
@@ -2130,8 +2194,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         totalOwed += SettlementLib.creditBucket(m, amount, unlockTimestamp);
     }
 
-    /// @dev Sums unlocked buckets, reverts if short, then deducts
-    ///      oldest-first (buckets are pushed chronologically).
+    /// @dev Takes `amount` out of the merchant's free money, or reverts if it is short.
     function _deductUnlocked(MerchantTypes.Merchant storage m, uint256 amount) internal {
         // Bucket mechanics in SettlementLib; the global owed total is decremented
         // HERE, for the same reason creditBucket adds it here — `totalOwed` is
@@ -2142,13 +2205,31 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         totalOwed -= amount;
     }
 
+    /// @dev The withdrawal `orderId`, if money can still come back for it, and its merchant.
+    ///
+    ///      That can be after it was closed. p2p.me can cancel a payout it had COMPLETED:
+    ///      the refund, principal and fee, comes with the ruling on a dispute
+    ///      (adminForceSettle). Or its insurance pays for one that stays COMPLETED
+    ///      (adminForceUnwedge). Both send it to `order.user`, the merchant's proxy.
+    ///
+    ///      So a closed one opens again until everything that was put in is back. Not while
+    ///      another payout is in flight, though: its USDC lies on the same proxy.
+    function _openWithdrawal(
+        uint256 orderId
+    ) private view returns (PendingWithdrawal storage w, MerchantTypes.Merchant storage m) {
+        w = withdrawals[orderId];
+        if (w.merchant == address(0)) revert UnknownWithdrawal();
+        m = merchants[w.merchant];
+        if (w.settled) {
+            if (w.returned >= w.amount + w.feeAdvanced) revert WithdrawalAlreadySettled();
+            if (m.inFlightWithdrawals != 0) revert WithdrawalInFlight();
+        }
+    }
+
     /// @dev AUDIT FIX #10: release a withdrawal's in-flight slot exactly once.
-    ///      Idempotent via `w.slotFreed`, so whichever lifecycle path runs first
-    ///      (an early adminForceUnwedge that frees the channel, then a later
-    ///      reconcile/adminForceSettle that finalises the refund) decrements
-    ///      inFlightWithdrawals only on the first call. Decoupling the slot release
-    ///      from `settled` lets a late PAID→CANCELLED refund still be swept and
-    ///      re-credited after the channel was un-wedged.
+    ///      Idempotent via `w.slotFreed`: a withdrawal that is closed again after it
+    ///      took in late money (_openWithdrawal) decrements inFlightWithdrawals only
+    ///      the first time.
     function _releaseSlot(PendingWithdrawal storage w, MerchantTypes.Merchant storage m) internal {
         if (w.slotFreed) return;
         w.slotFreed = true;
@@ -2157,53 +2238,21 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
     // ─── Admin ────────────────────────────────────────────────────────
 
-    /// @notice SUPER-ADMIN-ONLY: assign an admin's role tier. This is the single
-    ///         entry point for role-based access. Roles are hierarchical — a higher
-    ///         tier includes every lower tier's powers. Pass Role.NONE to revoke.
-    ///         Keeps the legacy `admins` bool in sync (true for any non-NONE role)
-    ///         so isAdmin / existing integrations keep working. No redeploy needed.
-    ///         Only the super-admin (not other owners) may assign roles.
-    /// @param who  The admin wallet.
-    /// @param role 0=NONE(revoke) 1=VIEWER 2=SUPPORT 3=MANAGER 4=FINANCE.
-    function setRole(address who, Role role) public onlySuperAdmin {
+    /// @notice SAFE ONLY: set the jobs of `who`. The single entry point for access.
+    /// @dev REPLACES everything `who` held: to add one job, read rolesOf first and
+    ///      send the full new set. 0 takes every job away. The Safe itself needs no
+    ///      job. See the list at `PAUSER`.
+    /// @param roles Sum of the job bits (1 PAUSER, 2 SUPPORT, 4 MANAGER, 8 FINANCE,
+    ///        16 FACE_CHECK).
+    function setRoles(address who, uint8 roles) external onlySuperAdmin {
         if (who == address(0)) revert InvalidAddress();
-        // The super-admin's own tier is FINANCE-by-virtue-of-superAdmin and can
-        // never be lowered — refuse any attempt to set a role on the super-admin
-        // (its access does not come from adminRole and must stay untouchable).
-        if (who == superAdmin) revert CannotRemoveSuperAdmin();
-        bool wasAdmin = adminRole[who] != Role.NONE;
-        adminRole[who] = role;
-        admins[who] = role != Role.NONE;
-        emit AdminRoleSet(who, uint8(role));
-        // Keep the legacy add/remove events firing for any listener still on them.
-        if (role != Role.NONE && !wasAdmin) emit AdminAdded(who);
-        if (role == Role.NONE && wasAdmin) emit AdminRemoved(who);
+        if (roles > ALL_ROLES) revert UnknownRole();
+        _setRoles(who, roles);
     }
 
-    // (addAdmin / removeAdmin were back-compat shims over setRole — use
-    // setRole(who, Role.FINANCE) and setRole(who, Role.NONE). Removed for size.)
-
-    /// @notice SUPER-ADMIN-ONLY: add another main owner (full access). Only the
-    ///         super-admin may grow the owner set — a regular owner cannot add or
-    ///         remove owners.
-    function addOwner(address who) external onlySuperAdmin {
-        if (who == address(0)) revert InvalidAddress();
-        if (isOwner[who]) revert AlreadyRegistered();
-        _addOwner(who);
-    }
-
-    /// @notice SUPER-ADMIN-ONLY: remove an owner. The super-admin can NEVER be
-    ///         removed (CannotRemoveSuperAdmin), and the LAST owner can never be
-    ///         removed either (the contract is never orphaned). Only the super-admin
-    ///         may remove owners.
-    function removeOwner(address who) external onlySuperAdmin {
-        if (!isOwner[who]) revert InvalidAddress();
-        // The super-admin is unremovable by anyone, including via the owner path.
-        if (who == superAdmin) revert CannotRemoveSuperAdmin();
-        if (ownerCount == 1) revert LastOwner();
-        isOwner[who] = false;
-        ownerCount--;
-        emit OwnerRemoved(who);
+    function _setRoles(address who, uint8 roles) private {
+        rolesOf[who] = roles;
+        emit RolesSet(who, roles);
     }
 
     /// @notice SUPER-ADMIN-ONLY: BEGIN a super-admin handoff to `next`. This is the
@@ -2215,7 +2264,8 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         that can't call accept never becomes super-admin, so root governance
     ///         can't be permanently orphaned by a single mistyped handoff. Re-call
     ///         with a different `next` to change the pending target, or address(0)
-    ///         to cancel a pending handoff.
+    ///         to cancel a pending handoff. This is how the Safe moves to a new Safe;
+    ///         changing its signers happens inside the Safe and needs nothing here.
     /// @param next The proposed new super-admin (address(0) cancels a pending one).
     function transferSuperAdmin(address next) external onlySuperAdmin {
         if (next == superAdmin) revert InvalidAddress(); // no-op handoff
@@ -2232,24 +2282,31 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     /// @notice Called by the PENDING super-admin to complete the handoff, proving
     ///         it controls the key. Only then does root actually move. Must run
     ///         within SUPER_ADMIN_HANDOFF_TTL of the proposal — an expired proposal
-    ///         reverts and must be re-issued by the current super-admin. `next`
-    ///         becomes an owner if it isn't already (the super-admin is always an
-    ///         owner); the PREVIOUS super-admin REMAINS an owner (not auto-evicted).
+    ///         reverts and must be re-issued by the current super-admin. Only a
+    ///         contract can accept, so root control never lands on one person's
+    ///         wallet by mistake. The previous super-admin keeps nothing, not even
+    ///         the jobs it had given itself.
     function acceptSuperAdmin() external {
         if (msg.sender != pendingSuperAdmin) revert OnlySuperAdmin();
         if (block.timestamp > pendingSuperAdminExpiry) revert HandoffExpired();
-        if (!isOwner[msg.sender]) _addOwner(msg.sender); // the super-admin is always an owner
+        _requireContract(msg.sender);
         address prev = superAdmin;
         superAdmin = msg.sender;
         pendingSuperAdmin = address(0);
         pendingSuperAdminExpiry = 0;
+        _setRoles(prev, 0);
         emit SuperAdminTransferred(prev, msg.sender);
     }
 
-    function _addOwner(address who) internal {
-        isOwner[who] = true;
-        ownerCount++;
-        emit OwnerAdded(who);
+    /// @notice SAFE ONLY: set the fee `merchant` pays on orders placed FROM NOW ON.
+    ///         0 for everyone until it is set. Orders that already exist keep the fee
+    ///         they were placed under, and money already credited is never touched.
+    /// @param bps Basis points of the sale: 100 = 1%. At most 10,000 (100%): above
+    ///        that a sale could not be credited.
+    function setFee(address merchant, uint256 bps) external onlySuperAdmin {
+        if (bps > 10_000) revert LimitOutOfBounds();
+        feeBps[merchant] = bps;
+        emit FeeSet(merchant, bps);
     }
 
     // ─── Fund helpers (INTERNAL custody) ──────────────────────────────
@@ -2298,22 +2355,35 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     }
 
     /// @dev The body every withdrawal recovery path shares: sweep THIS order's
-    ///      own capped refund (`w.amount + w.feeAdvanced`, never more than the
-    ///      proxy holds) off the merchant's proxy and re-credit exactly that,
-    ///      unlocking at `unlockAt`. Six paths used to inline these lines; one
-    ///      copy keeps sweep == credit in every one of them and frees the bytes
-    ///      the audit fixes needed under EIP-170.
+    ///      own capped refund (never more than the proxy holds) off the merchant's
+    ///      proxy and re-credit exactly that, unlocking at `unlockAt`. Six paths used
+    ///      to inline these lines; one copy keeps sweep == credit in every one of them
+    ///      and frees the bytes the audit fixes needed under EIP-170.
+    ///
+    ///      The cap is what the merchant put in, `w.amount + w.feeAdvanced`, minus what
+    ///      has come back before. For finalizeWithdrawal (`completed`) it is also minus
+    ///      what the Diamond took. The other paths may take that in, if it came back.
+    ///
+    ///      Below the cap a proxy cannot tell a refund from a sale stranded there. If
+    ///      a stranded sale lies next to a cancelled or stuck payout, that money may
+    ///      come back here: the merchant has it either way, but without the sale's fee
+    ///      and without OrderCompleted.
     function _recoverWithdrawal(
         PendingWithdrawal storage w,
         MerchantTypes.Merchant storage m,
-        uint256 unlockAt
+        uint256 unlockAt,
+        bool completed
     ) internal returns (uint256 recredit) {
         address merchantProxy = _ensureProxy(w.merchant);
+        uint256 cap = w.amount + w.feeAdvanced;
+        uint256 gone = w.returned;
+        if (completed) gone += w.taken;
         recredit = _sweepCapped(
             merchantProxy,
-            w.amount + w.feeAdvanced,
+            cap > gone ? cap - gone : 0,
             usdc.balanceOf(merchantProxy)
         );
+        w.returned += recredit;
         _creditBucket(m, recredit, unlockAt);
     }
 
@@ -2329,9 +2399,6 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         return usdc.balanceOf(address(this));
     }
 
-    // (transferOwnership was a back-compat shim that only called _addOwner —
-    // use addOwner. Root control moves with transferSuperAdmin. Removed for size.)
-
     // NOTE: there is intentionally NO setVault / flushToVault / migrateState.
     // Custody lives inside this contract, so there is no external vault to point
     // at and no cross-contract fund migration primitive to get wrong. An upgrade
@@ -2341,38 +2408,36 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     // by adopting someone else's custody. See docs/integrators/merchant-terminal.md.
 
     /// @notice Set (or clear) the per-transaction USDC cap for a currency. Lets
-    ///         the team onboard a NEW country and tune its cap entirely from the
-    ///         admin dashboard — no contract change, no redeploy. Pass cap = 0 to
+    ///         the team onboard a NEW country and tune its cap with one Safe
+    ///         transaction: no contract change, no redeploy. Pass cap = 0 to
     ///         clear the override and fall back to the INR/default rule.
-    /// @param currency The sale currency (bytes32, e.g. bytes32("MXN")).
+    /// @param currency The merchants' registered currency (bytes32, e.g. bytes32("MXN")).
     /// @param cap      Per-tx cap in USDC 6-decimals (e.g. 75 * 1e6). 0 = clear.
     ///                 Otherwise must be within limitBounds [minCap, maxCap].
-    function setPerTxCap(bytes32 currency, uint256 cap) external onlyRole(Role.MANAGER) {
+    /// @dev Safe only, like setDailyLimit: it applies to every merchant at once.
+    function setPerTxCap(bytes32 currency, uint256 cap) external onlySuperAdmin {
         MerchantRegistryLib.setPerTxCap(perTxCapOverride, limitBounds, currency, cap);
     }
 
-    /// @notice Set the live daily order limit per merchant (admin-settable — no
-    ///         redeploy). Must be within limitBounds [minDaily, maxDaily]; minDaily
+    /// @notice Safe only: set the live daily order limit of every merchant without a
+    ///         limit of their own. Must be within limitBounds [minDaily, maxDaily]; minDaily
     ///         is at least 1, so 0 (which would block all orders) never passes.
     ///         Applies from the next order; a merchant already at/over the new
     ///         lower limit simply can't place more today.
     /// @param newLimit New max orders per merchant per UTC day.
-    function setDailyLimit(uint256 newLimit) external onlyRole(Role.MANAGER) {
+    function setDailyLimit(uint256 newLimit) external onlySuperAdmin {
         MerchantRegistryLib.checkDailyLimit(limitBounds, newLimit);
         dailyLimit = newLimit;
         emit DailyLimitSet(newLimit);
     }
 
-    /// @notice Give one merchant their own daily order limit, or clear it
-    ///         (limit = 0) so they follow the global `dailyLimit` again. Same
-    ///         tier as the global limit, inside [minDaily, merchantDailyCeiling]:
-    ///         a MANAGER can move it but never past the ceiling the owners set.
-    ///         Applies from the next order. The library emits
-    ///         `MerchantDailyLimitSet(merchant, limit)`.
-    function setMerchantDailyLimit(
-        address merchant,
-        uint256 limit
-    ) external onlyRole(Role.MANAGER) {
+    /// @notice MANAGER: give one merchant their own daily order limit, or clear it
+    ///         (limit = 0) so they follow the global `dailyLimit` again. Inside
+    ///         [minDaily, merchantDailyCeiling]: a MANAGER can move it but never past
+    ///         the ceiling the Safe set. Applies from the next order. Works before
+    ///         the merchant has moved here, so limits can be written ahead of a
+    ///         switch. The library emits `MerchantDailyLimitSet(merchant, limit)`.
+    function setMerchantDailyLimit(address merchant, uint256 limit) external onlyRole(MANAGER) {
         MerchantRegistryLib.setMerchantDailyLimit(
             merchantDailyLimit,
             limitBounds,
@@ -2382,30 +2447,38 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         );
     }
 
-    /// @notice Owners and the super-admin: set the ceiling for merchants' own
-    ///         daily limits. Any owner may LOWER it — it applies to every own
-    ///         limit at once — but only the super-admin may RAISE it
-    ///         (RaiseNeedsSuperAdmin), the same rule as setLimitBounds. Never below
-    ///         minDaily. Emits `MerchantDailyCeilingSet(ceiling)`.
-    function setMerchantDailyCeiling(uint256 ceiling) external onlyOwner {
-        merchantDailyCeiling = MerchantRegistryLib.setMerchantCeiling(
-            limitBounds,
-            merchantDailyCeiling,
-            ceiling,
-            msg.sender == superAdmin
-        );
+    /// @notice FACE_CHECK: the owner of `merchant` passed the face check, so the
+    ///         merchant goes from the start limit to 25 orders a day.
+    /// @dev Works ONCE per merchant, and only while they have no limit of their own.
+    ///      So this job can neither choose a number nor undo a MANAGER's, not even
+    ///      after a MANAGER cleared it. The 25 stays under `merchantDailyCeiling`
+    ///      like every own limit. A merchant still on a previous version moves here
+    ///      with it; an address that is no merchant at all is refused, so a mistyped
+    ///      one never looks done.
+    function confirmFace(address merchant) external onlyRole(FACE_CHECK) {
+        _ensureMerchant(merchant);
+        if (!registered[merchant]) revert NotRegistered();
+        if (faceChecked[merchant] || merchantDailyLimit[merchant] != 0) revert LimitAlreadySet();
+        faceChecked[merchant] = true;
+        merchantDailyLimit[merchant] = DAILY_TX_LIMIT;
+        emit MerchantDailyLimitSet(merchant, DAILY_TX_LIMIT);
     }
 
-    /// @notice Owners and the super-admin: set the range the limits must stay
-    ///         within (review #4). Any owner may LOWER a max; only the
-    ///         super-admin may RAISE one (RaiseNeedsSuperAdmin), so no single
-    ///         admin key can lift the ceiling. FINANCE admins cannot set the
-    ///         range. MANAGER admins move the limits inside it.
+    /// @notice Safe only: set the ceiling for merchants' own daily limits. Lowering
+    ///         it applies to every own limit at once. Never below minDaily. Emits
+    ///         `MerchantDailyCeilingSet(ceiling)`.
+    function setMerchantDailyCeiling(uint256 ceiling) external onlySuperAdmin {
+        merchantDailyCeiling = MerchantRegistryLib.setMerchantCeiling(limitBounds, ceiling);
+    }
+
+    /// @notice Safe only: set the range the limits must stay within (review #4).
     ///         The live daily limit is pulled into the new range at once; per-tx
     ///         caps are clamped on read (see perTxCap), so narrowing the range
-    ///         takes effect immediately everywhere.
-    /// @param minDaily Lowest allowed daily order limit (at least 1).
-    /// @param maxDaily Highest allowed daily order limit.
+    ///         takes effect immediately. A merchant's OWN daily limit follows only
+    ///         minDaily: what holds it down is setMerchantDailyCeiling.
+    /// @param minDaily Lowest allowed daily order limit: at least 1, and not above
+    ///        `merchantDailyCeiling`, or no merchant's own limit would fit.
+    /// @param maxDaily Highest global daily limit (own limits: setMerchantDailyCeiling).
     /// @param minCap   Lowest allowed per-tx cap, USDC 6-decimals (at least 1 unit).
     /// @param maxCap   Highest allowed per-tx cap, USDC 6-decimals.
     function setLimitBounds(
@@ -2413,15 +2486,15 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         uint256 maxDaily,
         uint256 minCap,
         uint256 maxCap
-    ) external onlyOwner {
+    ) external onlySuperAdmin {
+        if (minDaily > merchantDailyCeiling) revert LimitOutOfBounds();
         uint256 d = MerchantRegistryLib.setBounds(
             limitBounds,
             minDaily,
             maxDaily,
             minCap,
             maxCap,
-            dailyLimit,
-            msg.sender == superAdmin
+            dailyLimit
         );
         if (d != dailyLimit) {
             dailyLimit = d;
@@ -2455,14 +2528,17 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         non-zero period must fall within [MIN,MAX]_SETTLEMENT_PERIOD.
     ///
     ///         Applies to NEW credits only; existing buckets keep their timestamp.
-    /// @param currency The offramp currency (bytes32, e.g. bytes32("BRL")). Non-zero.
+    /// @param currency The offramp currency (bytes32, e.g. bytes32("BRL")), capital
+    ///        letters only: "brl" would be another currency, and nobody's.
     /// @param period   Lock in seconds, or 0 to clear the override.
     function setLockPeriod(bytes32 currency, uint256 period) external onlySuperAdmin {
-        if (currency == bytes32(0)) revert InvalidCurrency();
-        if (period != 0 && (period < MIN_SETTLEMENT_PERIOD || period > MAX_SETTLEMENT_PERIOD))
-            revert InvalidLockPeriod();
-        lockPeriodOverride[currency] = period;
-        emit LockPeriodSet(currency, period);
+        MerchantRegistryLib.setLockPeriod(
+            lockPeriodOverride,
+            currency,
+            period,
+            MIN_SETTLEMENT_PERIOD,
+            MAX_SETTLEMENT_PERIOD
+        );
     }
 
     /// @notice Set (or clear via address(0)) the link relayer — the LinkRouter.
@@ -2474,21 +2550,22 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         customer-signature check on every link order in flight. Changing
     ///         who may drive link orders is a root-of-trust decision.
     ///
-    ///         It is NO LONGER a payout keeper: deliverFiatPayout and
-    ///         sweepStrandedBuy now admit only the merchant and owners, because
-    ///         whoever calls deliverFiatPayout chooses the payload that tells the
+    ///         It has no say over payouts: deliverFiatPayout admits only the
+    ///         merchant, because whoever calls it chooses the payload that tells the
     ///         LP where to send the merchant's fiat.
     function setTrustedRelayer(address relayer) external onlySuperAdmin {
         trustedRelayer = relayer;
         emit TrustedRelayerSet(relayer);
     }
 
-    /// @dev SUPPORT tier or higher — freezing is the baseline safety action.
+    /// @dev SUPPORT — freezing is the baseline safety action. Only a MANAGER can
+    ///      undo it. It works on this contract only: a merchant with money left on
+    ///      an earlier integrator has to be frozen there as well.
     ///      Stamps `frozenAt` (only on a fresh freeze, so re-calling while already
     ///      frozen does NOT extend the dormancy clock) to start the 90-day escheat
     ///      window. A subsequent unfreeze clears it, so escheat needs a CONTINUOUS
     ///      90-day freeze.
-    function freezeMerchant(address merchant) external onlyRole(Role.SUPPORT) {
+    function freezeMerchant(address merchant) external onlyRole(SUPPORT) {
         MerchantTypes.Merchant storage m = merchants[merchant];
         // Idempotent: re-freezing an already-frozen merchant is a silent no-op —
         // no event, so indexers see exactly one MerchantFrozen per freeze episode
@@ -2500,10 +2577,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         }
     }
 
-    /// @dev SUPPORT tier or higher. Clears `frozenAt` so any freeze/unfreeze cycle
+    /// @dev MANAGER. Clears `frozenAt` so any freeze/unfreeze cycle
     ///      RESETS the 90-day dormancy clock (escheat requires continuous freeze).
     ///      Idempotent — unfreezing a not-frozen merchant is a silent no-op.
-    function unfreezeMerchant(address merchant) external onlyRole(Role.SUPPORT) {
+    function unfreezeMerchant(address merchant) external onlyRole(MANAGER) {
         MerchantTypes.Merchant storage m = merchants[merchant];
         if (m.isFrozen) {
             m.isFrozen = false;
@@ -2552,16 +2629,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         if (!m.isFrozen || m.frozenAt == 0 || block.timestamp < m.frozenAt + ESCHEAT_PERIOD)
             revert NotEscheatable();
 
-        // Sum the merchant's ENTIRE balance (locked + unlocked) and zero every
-        // bucket, so the funds are accounted out exactly once.
-        uint256 amount = 0;
-        uint256 len = m.buckets.length;
-        for (uint256 i = 0; i < len; i++) {
-            amount += m.buckets[i].amount;
-            m.buckets[i].amount = 0;
-        }
+        // The merchant's ENTIRE balance (locked + unlocked), taken out of their list
+        // so the funds are accounted out exactly once.
+        uint256 amount = SettlementLib.takeAll(m);
         if (amount == 0) revert NothingToEscheat();
-        SettlementLib.compact(m); // drop the now-zeroed buckets
 
         // Decrement the global owed by exactly what we removed (solvency preserved),
         // then transfer the funds out of custody to the chosen destination.
@@ -2572,10 +2643,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     }
 
     /// @notice SUPER-ADMIN-ONLY: withdraw USDC the contract holds ABOVE totalOwed.
-    ///         Surplus accrues from sources no merchant is owed for — direct
-    ///         donations, Diamond over-refunds, and remainders absorbed when a
-    ///         recovery sweep pulls more off a proxy than that order's owedBack
-    ///         (the min() cap). Without this the surplus is stuck forever.
+    ///         This is how PayQR's fees are collected. USDC that somebody sent straight
+    ///         to this contract is surplus too (a refund of the Diamond never is: it
+    ///         goes to the merchant's proxy). Without this it would be stuck forever.
     ///
     ///         SAFE BY CONSTRUCTION: the amount is exactly
     ///         `balanceOf(this) - totalOwed`, so after the transfer
@@ -2593,23 +2663,55 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         emit ExcessSkimmed(to, excess);
     }
 
-    /// @notice BREAK-GLASS: halt all NEW activity (place order + every withdrawal).
-    ///         Open to EVERY owner so the emergency stop is fast and never bottle-
-    ///         necked on one key. This does NOT freeze existing custody or block
-    ///         recovery: the Diamond completion/cancel callbacks, reconcileWithdrawal,
-    ///         finalizeWithdrawal, deliverFiatPayout, and every admin recovery path
-    ///         keep working, so an incident can be safely wound down while paused.
-    function pause() external onlyOwner {
-        if (paused) revert PauseUnchanged();
-        paused = true;
+    /// @notice PAUSER: stop NEW PAYMENTS (counter and link) and new links for 72
+    ///         hours. It ends by itself, or earlier when the Safe calls unpause.
+    ///         Merchants can still withdraw, and everything already under way
+    ///         goes on (see "Emergency stops").
+    /// @dev Uses up the caller's PAUSER job, so one person can never keep PayQR
+    ///      paused by calling it again and again: the Safe gives the job back
+    ///      (setRoles) once it has looked at what happened. A running pause cannot be
+    ///      made longer. The Safe needs no job, so it can pause again.
+    function pause() external onlyRole(PAUSER) {
+        if (paused()) revert PauseUnchanged();
+        _setRoles(msg.sender, rolesOf[msg.sender] & ~PAUSER);
+        pausedUntil = block.timestamp + MAX_STOP;
         emit PausedSet(msg.sender);
     }
 
-    /// @notice Lift the break-glass pause and resume normal activity. Any owner.
-    function unpause() external onlyOwner {
-        if (!paused) revert PauseUnchanged();
-        paused = false;
+    /// @notice SAFE ONLY: end a pause early.
+    function unpause() external onlySuperAdmin {
+        if (!paused()) revert PauseUnchanged();
+        pausedUntil = 0;
         emit UnpausedSet(msg.sender);
+    }
+
+    /// @notice SAFE ONLY: stop all three withdraw functions, for 72 hours at most.
+    ///         Sales go on, and a bank payout already placed can still finish.
+    /// @dev The 72 hours are a budget. Ending a stop early keeps the rest for later
+    ///      (a false alarm must not leave the Safe without a stop when the real
+    ///      attack comes a day later), and the full 72 hours are back once
+    ///      withdrawals have been open for 7 days in a row. So there are never more
+    ///      than 72 hours of stop without 7 open days before the next.
+    function stopWithdrawals() external onlySuperAdmin {
+        uint256 ended = withdrawalsStoppedUntil;
+        if (block.timestamp < ended) revert PauseUnchanged(); // still running
+        uint256 left = block.timestamp >= ended + STOP_GAP ? MAX_STOP : stopLeft;
+        if (left == 0) revert PauseUnchanged(); // used up: wait for the 7 days
+        stopLeft = 0;
+        _setStop(block.timestamp + left);
+    }
+
+    /// @notice SAFE ONLY: end a withdrawal stop early.
+    function resumeWithdrawals() external onlySuperAdmin {
+        uint256 until = withdrawalsStoppedUntil;
+        if (block.timestamp >= until) revert PauseUnchanged();
+        stopLeft = until - block.timestamp;
+        _setStop(block.timestamp);
+    }
+
+    function _setStop(uint256 until) private {
+        withdrawalsStoppedUntil = until;
+        emit WithdrawalsStoppedSet(until);
     }
 
     /// @notice HIGH-2 admin recovery: claw a FROZEN merchant's in-flight, not-yet-
@@ -2620,12 +2722,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         Sweeps the merchant's proxy USDC back, re-credits their principal
     ///         (locked again under a fresh settlement period so a frozen account
     ///         can't immediately re-extract), and frees the in-flight slot.
-    function adminAbortWithdrawal(uint256 orderId) external onlyRole(Role.FINANCE) nonReentrant {
-        PendingWithdrawal storage w = withdrawals[orderId];
-        if (w.merchant == address(0)) revert UnknownWithdrawal();
-        if (w.settled) revert WithdrawalAlreadySettled();
+    function adminAbortWithdrawal(uint256 orderId) external onlyRole(FINANCE) nonReentrant {
+        (PendingWithdrawal storage w, MerchantTypes.Merchant storage m) = _openWithdrawal(orderId);
         if (w.upiDelivered) revert FiatAlreadyDelivered();
-        MerchantTypes.Merchant storage m = merchants[w.merchant];
         if (!m.isFrozen) revert MerchantNotFrozen(); // only for frozen accounts
 
         // Pre-PAID only (upiDelivered==false guard above): the principal still
@@ -2639,14 +2738,14 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // incident tool runs) is left for its own recovery path instead of being
         // absorbed into unattributed surplus. Re-locked under a fresh settlement
         // window — a frozen merchant shouldn't get instantly-available funds back.
-        uint256 recredit = _recoverWithdrawal(w, m, block.timestamp + _lockFor(m));
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), false);
 
         emit WithdrawalReconciled(w.merchant, orderId, recredit);
     }
 
-    /// @notice FINAL-AUDIT fix (disputed-clawback channel-brick): an owner-gated
-    ///         recovery for an in-flight withdrawal that NO other settle path can
-    ///         close — specifically a PAID→disputed→CANCELLED order, where
+    /// @notice FINAL-AUDIT fix (disputed-clawback channel-brick): a FINANCE-gated
+    ///         recovery for a withdrawal that no other path can close while the
+    ///         merchant is not frozen: a PAID→disputed→CANCELLED order, where
     ///         reconcileWithdrawal refuses the dispute, finalizeWithdrawal needs
     ///         COMPLETED, and adminAbortWithdrawal refuses upiDelivered. Without
     ///         this, inFlightWithdrawals stays stuck (bricking the merchant's
@@ -2655,26 +2754,24 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         Double-spend safety is structural and unconditional: we re-credit
     ///         ONLY what is physically refunded to the proxy. If fiat actually
     ///         reached the merchant, the Diamond did not refund the proxy, so
-    ///         proxyBal ≈ 0 and recredit ≈ 0. Owner-gated and requires the
+    ///         proxyBal ≈ 0 and recredit ≈ 0. FINANCE-gated and requires the
     ///         Diamond status to be CANCELLED (a real clawback), so it cannot be
-    ///         used to reverse a COMPLETED payout.
-    function adminForceSettle(uint256 orderId) external onlyRole(Role.FINANCE) nonReentrant {
-        PendingWithdrawal storage w = withdrawals[orderId];
-        if (w.merchant == address(0)) revert UnknownWithdrawal();
-        if (w.settled) revert WithdrawalAlreadySettled();
+    ///         used to reverse a COMPLETED payout. It does take in the refund when
+    ///         p2p.me itself reversed one, also after finalizeWithdrawal.
+    function adminForceSettle(uint256 orderId) external onlyRole(FINANCE) nonReentrant {
+        (PendingWithdrawal storage w, MerchantTypes.Merchant storage m) = _openWithdrawal(orderId);
 
         // Only for orders the Diamond clawed back — never a completed payout.
         uint8 status = _diamondOrder(orderId).status;
         if (status != STATUS_CANCELLED) revert WithdrawalNotCancellable();
 
         w.settled = true;
-        MerchantTypes.Merchant storage m = merchants[w.merchant];
-        _releaseSlot(w, m); // idempotent — may already be freed by adminForceUnwedge
+        _releaseSlot(w, m); // idempotent: it can have been closed before
 
-        // M-1 (admin path): capped sweep — leave any co-resident stranded funds
-        // on the shared proxy for their own recovery path (sweep == credit).
+        // M-1 (admin path): capped sweep. What is above this order's cap stays on
+        // the shared proxy for its own recovery path (sweep == credit).
         // Re-locked under a fresh settlement window (the order had reached PAID).
-        uint256 recredit = _recoverWithdrawal(w, m, block.timestamp + _lockFor(m));
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), false);
 
         emit WithdrawalReconciled(w.merchant, orderId, recredit);
     }
@@ -2686,12 +2783,12 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         path: finalizeWithdrawal needs COMPLETED, reconcile/adminForceSettle
     ///         need CANCELLED, adminAbortWithdrawal refuses upiDelivered.
     ///
-    ///         This call sweeps whatever the proxy holds and re-credits it (capped by
-    ///         the physical balance — the structural double-spend guard). It then
+    ///         This call sweeps up to this order's own cap and re-credits it (never more
+    ///         than is really on the proxy, the structural double-spend guard). It then
     ///         FINALISES (settles + frees the slot) ONLY when the FULL refund has
-    ///         landed (recredit >= owedBack): the order is genuinely done. If the
-    ///         refund has NOT fully arrived yet (proxyBal < owedBack; e.g. still
-    ///         escrowed on the Diamond), it does NOT settle and does NOT free the slot
+    ///         landed (returned >= amount + feeAdvanced): the order is genuinely done.
+    ///         If the refund has NOT fully arrived yet (e.g. still escrowed on the
+    ///         Diamond), it does NOT settle and does NOT free the slot
     ///         — leaving reconcile/adminForceSettle able to recover the eventual
     ///         PAID→CANCELLED refund without a NEW withdrawal's principal being
     ///         mis-swept off the shared proxy (AUDIT FIX #10: never strand a late
@@ -2707,34 +2804,34 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         free on a landed refund, which reintroduced the very brick FIX #9
     ///         removed for the proxyBal==0 wedge — the abandon path restores it.)
     ///
+    ///         It is also the way to take in what p2p.me's insurance paid for a payout
+    ///         that stays COMPLETED, before or after finalizeWithdrawal.
+    ///
     ///         Gated on the merchant being FROZEN (incident tool). Re-locked under a
     ///         fresh settlement window so a frozen account never gets instantly-
     ///         spendable funds back.
-    function adminForceUnwedge(uint256 orderId) external onlyRole(Role.FINANCE) nonReentrant {
-        PendingWithdrawal storage w = withdrawals[orderId];
-        if (w.merchant == address(0)) revert UnknownWithdrawal();
-        if (w.settled) revert WithdrawalAlreadySettled();
-        MerchantTypes.Merchant storage m = merchants[w.merchant];
+    function adminForceUnwedge(uint256 orderId) external onlyRole(FINANCE) nonReentrant {
+        (PendingWithdrawal storage w, MerchantTypes.Merchant storage m) = _openWithdrawal(orderId);
         // Frozen-only, like adminAbortWithdrawal — the safety gate that makes this
         // an incident tool, not a routine one. Unlike adminAbort, it does NOT
         // refuse upiDelivered: the whole point is to close a PAID-but-never-
         // terminalised order that adminAbort cannot touch.
         if (!m.isFrozen) revert MerchantNotFrozen();
 
-        // M-1 (admin path): capped sweep. Taking min(owedBack, proxyBal) instead
-        // of the full balance leaves a co-resident stranded BUY / other order's
-        // funds on the shared proxy for their own recovery path. This also does
-        // NOT change the finalize decision below: when the full refund has landed
-        // recredit still == owedBack, and when it hasn't recredit < owedBack — the
-        // cap only ever removes SURPLUS above owedBack, which was never this
-        // order's to credit anyway.
-        uint256 recredit = _recoverWithdrawal(w, m, block.timestamp + _lockFor(m));
+        // M-1 (admin path): capped sweep. What the proxy holds above this order's
+        // cap stays there for its own recovery path. Below the cap a refund and a
+        // stranded BUY cannot be told apart (_recoverWithdrawal). The cap does NOT
+        // get in the way of the finalize decision below: a full refund brings
+        // `returned` up to what was put in (amount + feeAdvanced), and what the cap
+        // leaves out is SURPLUS above that, which was never this order's to credit
+        // anyway.
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), false);
 
         // AUDIT FIX #10: only finalise (settle + free the slot) when the FULL refund
         // has already landed and been re-credited — then nothing more is owed back
         // and the order is genuinely done. If the refund hasn't fully arrived yet
-        // (proxyBal < owedBack; classically proxyBal==0 because the order is still
-        // escrowed on the Diamond), we DO NOT settle and DO NOT free the slot:
+        // (classically the proxy is empty because the USDC is still escrowed on the
+        // Diamond), we DO NOT settle and DO NOT free the slot:
         //   • Not settling leaves reconcileWithdrawal / adminForceSettle able to
         //     sweep and re-credit the eventual PAID→CANCELLED refund later, so the
         //     merchant's principal+fee is never permanently stranded (the bug this
@@ -2748,7 +2845,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         //     moment the refund lands and a recovery path settles this order.
         // So: the "wedge" is fully cleared for a landed refund; for a not-yet-landed
         // refund the order stays open and safely recoverable rather than sealed.
-        if (recredit >= w.amount + w.feeAdvanced) {
+        if (w.returned >= w.amount + w.feeAdvanced) {
             w.settled = true;
             _releaseSlot(w, m);
         }
@@ -2772,20 +2869,15 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         recover a wedged channel.
     ///
     ///         SAFETY: same structural double-spend guard — it re-credits ONLY what is
-    ///         physically on the proxy right now (min(owedBack, proxyBal)); if fiat
+    ///         physically on the proxy right now, up to this order's own cap; if fiat
     ///         actually reached the merchant, the Diamond did not refund the proxy so
     ///         proxyBal ≈ 0 → recredit ≈ 0, and the merchant cannot reclaim USDC they
-    ///         already converted to fiat. Because it SETTLES the order, this is a
-    ///         deliberate one-way "abandon": if a refund somehow arrives AFTER, it is
-    ///         not auto-recovered (the operator accepted that when abandoning) — but no
-    ///         cross-order mis-attribution is possible (the order is closed, so no later
-    ///         recovery sweep runs against the shared proxy). FROZEN-gated + FINANCE-
-    ///         gated, like the other incident tools; re-locked under a fresh window.
-    function adminForceAbandonWedge(uint256 orderId) external onlyRole(Role.FINANCE) nonReentrant {
-        PendingWithdrawal storage w = withdrawals[orderId];
-        if (w.merchant == address(0)) revert UnknownWithdrawal();
-        if (w.settled) revert WithdrawalAlreadySettled();
-        MerchantTypes.Merchant storage m = merchants[w.merchant];
+    ///         already converted to fiat. If a refund somehow arrives AFTER, nothing is
+    ///         lost: the paths for a CANCELLED order still take it in (_openWithdrawal).
+    ///         FROZEN-gated + FINANCE-gated, like the other incident tools; re-locked
+    ///         under a fresh window.
+    function adminForceAbandonWedge(uint256 orderId) external onlyRole(FINANCE) nonReentrant {
+        (PendingWithdrawal storage w, MerchantTypes.Merchant storage m) = _openWithdrawal(orderId);
         if (!m.isFrozen) revert MerchantNotFrozen();
 
         // Unconditionally close the order and free the channel — this is the whole
@@ -2793,10 +2885,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         w.settled = true;
         _releaseSlot(w, m);
 
-        // M-1 (admin path): capped sweep — re-credit only min(owedBack, proxyBal),
-        // leaving any co-resident stranded funds on the shared proxy for their own
-        // recovery path (fiat delivered → no refund → recredit ≈ 0).
-        uint256 recredit = _recoverWithdrawal(w, m, block.timestamp + _lockFor(m));
+        // M-1 (admin path): capped sweep (fiat delivered → no refund → recredit ≈ 0).
+        // If a sale is stranded on the same proxy, its USDC comes back here up to this
+        // order's cap, and the rest stays for sweepStrandedBuy (_recoverWithdrawal).
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), false);
 
         emit WithdrawalReconciled(w.merchant, orderId, recredit);
     }
@@ -2835,7 +2927,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
     /// @notice On-chain merchant profile, so the UI needs no off-chain store.
     ///         Returns the ENCRYPTED payout handle (opaque ciphertext — only the
-    ///         merchant/LP can decrypt it; the raw handle is never on-chain in the
+    ///         merchant can decrypt it; the raw handle is never on-chain in the
     ///         clear), shop name, offramp currency, registration + freeze status.
     function getMerchantInfo(
         address merchant
@@ -2889,7 +2981,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         return MerchantRegistryLib.fromCurrency(merchants[merchant].currency);
     }
 
-    // ─── Proxy helpers (mirror ExampleIntegrator exactly) ─────────────
+    // ─── Proxy helpers (ExampleIntegrator's, plus proxyMerchant) ──────
 
     /// @notice Predicts the deterministic UserProxy address for `user`.
     ///         The clone may not yet be deployed — check `code.length` if
@@ -2904,7 +2996,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
             );
     }
 
-    /// @dev Salt is the user EOA only. The "deployer" component of the
+    /// @dev Salt is the user's address only. The "deployer" component of the
     ///      CREATE2 address derivation is the integrator (this contract),
     ///      so a (integrator, user) pair maps to exactly one proxy address.
     function _salt(address user) internal pure returns (bytes32) {
@@ -2929,8 +3021,8 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
                 _salt(user)
             );
             assert(deployed == proxy);
-            // Record proxy => owner so validateOrder can recognize a SELL
-            // placed by one of our own merchant proxies.
+            // Record proxy => owner so validateOrder and onOrderComplete can turn
+            // one of our own proxies back into its merchant.
             proxyMerchant[proxy] = user;
             emit UserProxyDeployed(user, proxy);
         }
