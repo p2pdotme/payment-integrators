@@ -49,12 +49,13 @@ npx hardhat test
 
 ## Authoring a new integrator
 
-1. Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/PROXY-PATTERN.md`](docs/PROXY-PATTERN.md).
-2. Copy [`contracts/templates/MyIntegrator.sol`](contracts/templates/MyIntegrator.sol) into `contracts/integrators/<your-name>/`.
-3. Implement `IP2PIntegrator`. Use the canonical `UserProxy` — do not fork it.
-4. Add hardhat tests using the provided mocks.
-5. Open a PR. Follow [`CONTRIBUTING.md`](CONTRIBUTING.md).
-6. Once merged, request whitelisting per [`docs/WHITELISTING.md`](docs/WHITELISTING.md).
+1. Tell us what you want to build, before you write any Solidity: info@p2pkit.com, or your Telegram group if you have one. [`CONTRIBUTING.md`](CONTRIBUTING.md#before-you-start) says what to send.
+2. Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/PROXY-PATTERN.md`](docs/PROXY-PATTERN.md).
+3. Copy [`contracts/templates/MyIntegrator.sol`](contracts/templates/MyIntegrator.sol) into `contracts/integrators/<your-name>/`.
+4. Implement `IP2PIntegrator`. Use the canonical `UserProxy` — do not fork it.
+5. Add hardhat tests using the provided mocks.
+6. Open a PR. Follow [`CONTRIBUTING.md`](CONTRIBUTING.md).
+7. Once merged, request whitelisting per [`docs/WHITELISTING.md`](docs/WHITELISTING.md).
 
 ### Claude Code skills (optional, accelerator)
 

@@ -1,34 +1,38 @@
 # Whitelist request
 
-Fill this in and send it to info@p2pkit.com, or post it in your Telegram group if you have one. Title: `[Whitelist] <Integrator Name> on <network>`.
+Copy this form, fill it in, and send it to info@p2pkit.com, or post it in your Telegram group if you have one. Fill in every line that doesn't say "optional". [WHITELISTING.md](WHITELISTING.md#3-send-your-whitelist-request) explains the less obvious ones.
 
+Subject: `[Whitelist] <Integrator name> on <network>`
+
+```markdown
 ## Integrator
 
 - **Name**:
-- **Source path**: `contracts/integrators/<...>`
-- **Merged commit SHA**:
+- **Source path**: contracts/integrators/...
+- **Merged commit**:
 
 ## Deployment
 
-- **Network**: `base` / `baseSepolia`
-- **Deployed address**: `0x...`
-- **Deployer address**: `0x...`
+- **Network**: base or baseSepolia
+- **Integrator address**: 0x...
+- **Deployer address**: 0x...
 - **Constructor args used**:
-- **Block / tx hash of deployment**:
+- **Block and transaction hash of the deployment** (optional):
 
 ## Verification
 
-- **Etherscan / Basescan link**: <full URL with verified source>
+- **Etherscan / Basescan link** (with the verified source):
 - **Sourcify link** (optional):
-- **Runtime bytecode hash**: `0x...` <!-- cast code <addr> | cast keccak -->
-- **Pinned proxyImpl**: `0x...` <!-- the UserProxy implementation address the integrator deployed -->
+- **Runtime bytecode hash**: 0x...
+- **Pinned proxyImpl**: 0x...
 
 ## Operational params
 
-- **Expected `circleId`(s)**:
-- **`usdcThroughIntegrator`**: `true` / `false`
-- **Owner address** (integrator owner):
-- **Maintainer contact** (for incident response):
+- **Expected circleId(s)**:
+- **usdcThroughIntegrator**: true or false
+- **cancelCallbackEnabled**: true or false
+- **Owner address** (of the integrator): 0x...
+- **Operational contact** (for incident response):
 
 ## Pre-flight
 
@@ -38,3 +42,4 @@ Fill this in and send it to info@p2pkit.com, or post it in your Telegram group i
 - [ ] Any upstream allowlists (e.g. Megapot batch facilitator) have been set up
 
 ## Notes
+```

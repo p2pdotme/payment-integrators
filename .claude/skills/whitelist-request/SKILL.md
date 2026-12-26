@@ -22,7 +22,7 @@ If `$address` is empty, ask: "What's the deployed integrator address? (0x… che
 
 Validate the address is 20 bytes hex. **Soft-warn** if not checksummed but accept it (we'll normalise via `cast` later).
 
-If `$chain` is empty, ask: "Which chain? `base` (mainnet, 8453) or `base-sepolia` (84532)?" Default to `base-sepolia` for new deployments.
+If `$chain` is empty, ask: "Which chain? `base` (mainnet, 8453) or `baseSepolia` (84532)?" Default to `baseSepolia` for new deployments. Read `base-sepolia` as `baseSepolia`: that's the name in `hardhat.config.ts` and in the request.
 
 ## Step 2 — Verify bytecode parity
 
@@ -81,18 +81,19 @@ Ask the user, one at a time, with sensible defaults:
 6. **Sourcify URL** [optional].
 7. **Expected `circleId`(s)** — one or more numeric IDs. Read [docs/INTEGRATORS.md](../../../docs/INTEGRATORS.md) for context on what a circleId is if the user is unsure.
 8. **Owner address** of the integrator (the address that called `setBaseTxLimit` / `setMaxTxLimit` / etc.) — read via `cast call <addr> "owner()(address)"`.
-9. **Maintainer contact** for incident response — default `dev@p2p.me`.
+9. **Operational contact** for incident response — default `dev@p2p.me`.
 10. **`usdcThroughIntegrator`** — `true` or `false`, pinned at registration. It must match what the integrator's `onOrderComplete` expects.
+11. **`cancelCallbackEnabled`** — `true` or `false`, default `false`. Before you write `true`, check in the source that `onOrderComplete` accepts an order that was cancelled before, and that `onOrderCancel` copes with being called more than once. If either fails, say so and write `false`.
 
 ## Step 5 — Write the request
 
-Read `docs/WHITELIST-REQUEST-TEMPLATE.md`, leave out its title and the instructions above the first section, and substitute every placeholder. The template's structure must be preserved — reviewers expect the same section headers in the same order.
+Take the form in `docs/WHITELIST-REQUEST-TEMPLATE.md` (the text inside the code block) and fill in every line. Put the on-chain hash in **Runtime bytecode hash**, and the artifact's hash under **Notes**, with "exact match" or "metadata-stripped match". The template's structure must be preserved — reviewers expect the same section headers in the same order.
 
 Fill in the four pre-flight checkboxes with `[x]` only if you can verify them:
 
 - `Bytecode hash matches the merged commit` — `[x]` only if Step 2 produced a clean match (or metadata-stripped match the user confirmed). Otherwise leave `[ ]` and add a note under the checkbox.
 - `Etherscan source verified` — `[x]` if the user provided a Basescan URL with "Contract" tab and "Source" code visible.
-- `(mainnet only) Sepolia version has been live with successful E2E orders` — only relevant for `base` requests. For `base-sepolia`, change this line to a note instead of a checkbox.
+- `(mainnet only) Sepolia version has been live with successful E2E orders` — only relevant for `base` requests. For `baseSepolia`, change this line to a note instead of a checkbox.
 - `Any upstream allowlists have been set up` — leave `[ ]` and ask the user; this is integrator-specific (e.g. LotPot needs Megapot's `BatchPurchaseFacilitator` allowlist).
 
 Write the request to `/tmp/whitelist-request-<short-sha>-<address-prefix>.md` and let the user read it.
@@ -111,9 +112,9 @@ Tell the user to email it to info@p2pkit.com, or to post it in their Telegram gr
 
 Print next-step guidance:
 
-1. Send the request. The protocol team starts when it arrives.
+1. Send the request, and write down when and where you sent it. The protocol team starts when it arrives.
 2. The protocol team will verify bytecode independently before submitting the on-chain `registerIntegrator` tx.
-3. Once registered, update `docs/INTEGRATORS.md` with the row (address, source commit, whitelisted-since date, status). This is enforced by reviewer eyes, not CI — see the "How this table is maintained" note in that doc.
+3. Once registered, update `docs/INTEGRATORS.md` with the row (address, source commit, whitelisted-since date, status), and say in that PR when and where the request was sent. This is enforced by reviewer eyes, not CI — see the "How this table is maintained" note in that doc.
 4. For mainnet whitelists, expect a 7-day review window; for Sepolia, same-day is normal.
 
 ## Failure modes — what to do

@@ -134,7 +134,7 @@ slither contracts/integrators/<your-name>
 Merging puts your code in the repo. To go live on mainnet:
 
 1. Deploy + verify on Etherscan / Sourcify.
-2. Send your whitelist request to info@p2pkit.com, or post it in your Telegram group, with deployed address, bytecode hash, expected `circleId`(s), and verification links.
+2. Fill in the [whitelist request](docs/WHITELIST-REQUEST-TEMPLATE.md) and send it to info@p2pkit.com, or post it in your Telegram group.
 3. P2P team verifies bytecode matches the merged commit, then submits the whitelist transaction.
 
 See [`docs/WHITELISTING.md`](docs/WHITELISTING.md) for the full flow.

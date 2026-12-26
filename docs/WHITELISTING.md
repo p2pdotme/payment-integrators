@@ -36,17 +36,14 @@ The source on Etherscan must match the merged commit. Reviewers will diff the ve
 
 ### 3. Send your whitelist request
 
-Email it to info@p2pkit.com, or post it in your Telegram group if you have one. You can fill in [`WHITELIST-REQUEST-TEMPLATE.md`](WHITELIST-REQUEST-TEMPLATE.md). Required fields:
+Fill in the form in [`WHITELIST-REQUEST-TEMPLATE.md`](WHITELIST-REQUEST-TEMPLATE.md) and email it to info@p2pkit.com, or post it in your Telegram group if you have one. These lines need some explaining:
 
-- **Network**: `base` or `baseSepolia`
-- **Integrator address**: `0x...`
+- **Merged commit**: short SHA, e.g. `8f89206`
 - **Pinned `proxyImpl`**: `0x...` — output of `cast call <integrator> "proxyImpl()(address)" --rpc-url <rpc>`
-- **`usdcThroughIntegrator`**: `true` or `false` — pinned at registration. `true` routes BUY proceeds to the integrator on completion (e.g. LotPot); `false` routes direct to the order's `recipientAddr`. Must match what the integrator's `onOrderComplete` was coded to expect.
-- **Deployer address**: `0x...`
-- **Merged commit hash**: short SHA, e.g. `8f89206`
-- **Bytecode hash**: `keccak256(<runtime bytecode>)` — paste output of `cast code <addr> | cast keccak`
-- **Etherscan verification link**: full URL
+- **Runtime bytecode hash**: `keccak256(<runtime bytecode>)` — paste output of `cast code <addr> | cast keccak`
 - **Expected `circleId`(s)**: integer(s) the integrator will pass to `placeB2BOrder`
+- **`usdcThroughIntegrator`**: `true` or `false` — pinned at registration. `true` routes BUY proceeds to the integrator on completion (e.g. `ExampleIntegrator`); `false` routes direct to the order's `recipientAddr` (e.g. LotPot, where that's the user's proxy). Must match what the integrator's `onOrderComplete` was coded to expect.
+- **`cancelCallbackEnabled`**: `true` or `false` — whether the Diamond calls your `onOrderCancel` when a BUY order is cancelled. Leave it `false` unless you need it. With `true`, `onOrderComplete` must still accept an order that was cancelled before, because a won dispute completes it later, and `onOrderCancel` must cope with being called more than once.
 - **Operational contact**: how to reach you for incident response
 
 ### 4. P2P team verifies + whitelists
@@ -57,9 +54,9 @@ Reviewers:
 2. Confirm verified source on Etherscan matches the merged commit.
 3. Confirm the integrator's pinned `proxyImpl` matches the canonical `UserProxy` bytecode. This is an **off-chain review check** — the Diamond does not re-verify proxy bytecode on `registerIntegrator`; it only stores the address. If a non-canonical `proxyImpl` is registered, the CREATE2 auth path still works (clones of the non-canonical impl will pass `msg.sender` derivation) but the proxy's USDC-trapping behavior would be whatever the non-canonical impl implements. The off-chain bytecode-match is therefore the actual security gate.
 4. Confirm constructor parameters (Diamond address, USDC address, per-tx and daily limits, etc.) are correct.
-5. Submit `registerIntegrator(integrator, usdcThroughIntegrator, proxyImpl)` on the Diamond (gated by `onlySuperAdmin`).
+5. Submit `registerIntegrator(integrator, usdcThroughIntegrator, proxyImpl, cancelCallbackEnabled)` on the Diamond (gated by `onlySuperAdmin`).
 
-**`proxyImpl` is set-once per integrator.** Re-registering the same integrator address with a different `proxyImpl` reverts with `B2BProxyImplLocked` — this is the on-chain enforcement that prevents a registered integrator from later rotating its proxy implementation under existing clones. The other fields (`isActive`, `usdcThroughIntegrator`) can be re-asserted by calling `registerIntegrator` again with the same `proxyImpl`. To take an integrator offline, use `deactivateIntegrator(integrator)`; in-flight orders continue to complete, only new placements fail.
+**`proxyImpl` is set-once per integrator.** Re-registering the same integrator address with a different `proxyImpl` reverts with `B2BProxyImplLocked` — this is the on-chain enforcement that prevents a registered integrator from later rotating its proxy implementation under existing clones. The other fields (`isActive`, `usdcThroughIntegrator`, `cancelCallbackEnabled`) can be re-asserted by calling `registerIntegrator` again with the same `proxyImpl`. To take an integrator offline, use `deactivateIntegrator(integrator)`; in-flight orders continue to complete, only new placements fail.
 
 ### 5. Smoke-test on Sepolia first
 
