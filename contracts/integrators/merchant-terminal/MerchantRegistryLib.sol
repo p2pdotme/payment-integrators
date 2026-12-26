@@ -17,11 +17,11 @@ import { IReputationManager, IReputationManagerGetter } from "../../interfaces/I
  * index put it 533 bytes over, and lowering the optimizer to `runs: 1` still
  * left it 258 over while raising gas on every function in the contract.
  *
- * So the pure, self-contained parts of registration move out here. These were
+ * So the pure, self-contained parts of registration moved out here. They were
  * good candidates because they touch NO custody state: two `pure` codecs and
- * one `pure` validator. The withdrawal and fund-helper sections are the larger
- * prize (~44% of the contract) but they are audited custody code and belong in
- * their own reviewed change.
+ * one `pure` validator. The withdrawal and fund-helper sections were the larger
+ * prize (~44% of the contract), but they are audited custody code: of those, only
+ * the bucket helpers have moved (SettlementLib).
  *
  * Because these are `public` library functions they are reached by DELEGATECALL,
  * so behaviour is identical and only the code's location changes.
@@ -30,9 +30,7 @@ library MerchantRegistryLib {
     error InvalidCurrency();
     error BusinessSectorRequired();
     error LimitOutOfBounds();
-    /// @dev Only the super-admin may raise a maximum. One stolen or careless
-    ///      admin key must never be able to lift the ceiling on its own.
-    error RaiseNeedsSuperAdmin();
+    error InvalidLockPeriod();
     error InvalidMerchant();
     error UserBlacklisted(address user);
 
@@ -42,16 +40,15 @@ library MerchantRegistryLib {
     /// @dev The ceiling every merchant's own daily limit must stay under.
     event MerchantDailyCeilingSet(uint256 ceiling);
     event LimitBoundsSet(uint256 minDaily, uint256 maxDaily, uint256 minCap, uint256 maxCap);
+    event LockPeriodSet(bytes32 indexed currency, uint256 period);
 
     // ─── Merchant limits and their range (PR #108 review #4) ──────────
     //
-    // Owners and the super-admin set a [min, max] range (setBounds); MANAGER
-    // admins and above set the limits inside it (setPerTxCap, checkDailyLimit,
-    // setMerchantDailyLimit).
-    // Any owner may LOWER a maximum — the safe direction, and fast in an
-    // emergency — but only the super-admin may RAISE one. FINANCE admins do
-    // not set the range at all: raising it is a risk decision, not money
-    // recovery. Here rather than in the integrator for size only.
+    // The Safe sets a [min, max] range (setBounds, setMerchantCeiling) and the
+    // limits that apply to every merchant (setPerTxCap, checkDailyLimit). A MANAGER
+    // sets one merchant's own daily limit inside the range (setMerchantDailyLimit).
+    // Who may call what is checked in the integrator; this code is here rather than
+    // there for size only.
 
     /// @dev Per-tx cap when no override is set: India 50 USDC, elsewhere 100.
     uint256 internal constant PER_TX_CAP_INR = 50 * 1e6;
@@ -64,7 +61,16 @@ library MerchantRegistryLib {
         mapping(bytes32 => uint256) storage overrides,
         MerchantTypes.LimitBounds storage b,
         bytes32 currency
-    ) public view returns (uint256 cap) {
+    ) public view returns (uint256) {
+        return capOf(overrides, b, currency);
+    }
+
+    /// @dev perTxCap for other libraries: internal, so they need no link to this one.
+    function capOf(
+        mapping(bytes32 => uint256) storage overrides,
+        MerchantTypes.LimitBounds storage b,
+        bytes32 currency
+    ) internal view returns (uint256 cap) {
         cap = overrides[currency];
         if (cap == 0) cap = currency == bytes32("INR") ? PER_TX_CAP_INR : PER_TX_CAP_DEFAULT;
         if (cap > b.maxCap) cap = b.maxCap;
@@ -79,10 +85,25 @@ library MerchantRegistryLib {
         bytes32 currency,
         uint256 cap
     ) public {
-        if (currency == bytes32(0)) revert InvalidCurrency();
+        _checkCurrency(currency);
         if (cap != 0 && (cap < b.minCap || cap > b.maxCap)) revert LimitOutOfBounds();
         overrides[currency] = cap;
         emit PerTxCapSet(currency, cap);
+    }
+
+    /// @notice Set (period > 0) or clear (0) a currency's own hold, in seconds. A set
+    ///         period must be inside [min, max].
+    function setLockPeriod(
+        mapping(bytes32 => uint256) storage overrides,
+        bytes32 currency,
+        uint256 period,
+        uint256 min,
+        uint256 max
+    ) public {
+        _checkCurrency(currency);
+        if (period != 0 && (period < min || period > max)) revert InvalidLockPeriod();
+        overrides[currency] = period;
+        emit LockPeriodSet(currency, period);
     }
 
     /// @notice Reverts unless `limit` is inside [minDaily, maxDaily]. minDaily is
@@ -94,11 +115,11 @@ library MerchantRegistryLib {
     /// @notice Give one merchant their own daily order limit (limit > 0), or
     ///         clear it (0) so they follow the global `dailyLimit` again. A set
     ///         limit must be inside [minDaily, ceiling]: a MANAGER can move a
-    ///         merchant's limit but never past the ceiling the owners set.
+    ///         merchant's limit but never past the ceiling the Safe set.
     /// @param ceiling The per-merchant ceiling (`merchantDailyCeiling`), its OWN
     ///        maximum, apart from `maxDaily` (the contract PR's review, round 3,
     ///        note 1): one merchant can be given more than the global maximum
-    ///        without widening the global limit's range for every MANAGER.
+    ///        without widening the global limit's range.
     function setMerchantDailyLimit(
         mapping(address => uint256) storage overrides,
         MerchantTypes.LimitBounds storage b,
@@ -114,7 +135,7 @@ library MerchantRegistryLib {
 
     /// @notice `merchant`'s daily order limit: their own if one is set, else the
     ///         global limit. An own limit is pulled inside [minDaily, ceiling] on
-    ///         read, so an owner lowering the ceiling in an emergency (or raising
+    ///         read, so the Safe lowering the ceiling in an emergency (or raising
     ///         minDaily) takes effect at once for every merchant.
     function dailyLimitOf(
         mapping(address => uint256) storage overrides,
@@ -130,18 +151,12 @@ library MerchantRegistryLib {
     }
 
     /// @notice Validate a new per-merchant ceiling and return it (the caller
-    ///         stores it). The same rule as the limits' range (setBounds): any
-    ///         owner may LOWER it, only the super-admin may RAISE it, so no single
-    ///         admin key can lift what one merchant may take in a day. Never
-    ///         below minDaily.
+    ///         stores it). Never below minDaily.
     function setMerchantCeiling(
         MerchantTypes.LimitBounds storage b,
-        uint256 current,
-        uint256 ceiling,
-        bool callerIsSuperAdmin
+        uint256 ceiling
     ) public returns (uint256) {
         if (ceiling < b.minDaily || ceiling > type(uint64).max) revert LimitOutOfBounds();
-        if (ceiling > current && !callerIsSuperAdmin) revert RaiseNeedsSuperAdmin();
         emit MerchantDailyCeilingSet(ceiling);
         return ceiling;
     }
@@ -154,8 +169,7 @@ library MerchantRegistryLib {
         uint256 maxDaily,
         uint256 minCap,
         uint256 maxCap,
-        uint256 dailyLimit,
-        bool callerIsSuperAdmin
+        uint256 dailyLimit
     ) public returns (uint256) {
         if (
             minDaily == 0 ||
@@ -165,11 +179,6 @@ library MerchantRegistryLib {
             minCap > maxCap ||
             maxCap > type(uint64).max
         ) revert LimitOutOfBounds();
-        // Raising a maximum widens what every merchant may take in a day or in
-        // one sale: that needs the super-admin. Lowering one, or moving a
-        // minimum inside the current maximum, never lifts the ceiling.
-        if (!callerIsSuperAdmin && (maxDaily > b.maxDaily || maxCap > b.maxCap))
-            revert RaiseNeedsSuperAdmin();
         b.minDaily = uint64(minDaily);
         b.maxDaily = uint64(maxDaily);
         b.minCap = uint64(minCap);
@@ -219,7 +228,7 @@ library MerchantRegistryLib {
      *      writes, so nothing about custody or accounting moves out of the
      *      integrator.
      *
-     *      Currency bytes must be uppercase A-Z (ISO-4217 style): see the loop.
+     *      Currency bytes must be uppercase A-Z (ISO-4217 style): see _checkCurrency.
      *
      *      AUDIT (MED), preserved verbatim from the inline version: enforce
      *      CANONICAL bytes32 form on BOTH entry points — left-aligned code,
@@ -236,6 +245,14 @@ library MerchantRegistryLib {
      *      point the money actually needs somewhere to land.
      */
     function validateRegistration(bytes32 currency, bytes32 businessSector) public pure {
+        _checkCurrency(currency);
+        validateSector(businessSector);
+    }
+
+    /// @dev Reverts unless `currency` is a code in canonical form: capital letters A-Z
+    ///      from the left, then zeros. The same rule for a registration, a cap and a
+    ///      hold, so a setting can never miss the merchants it is meant for.
+    function _checkCurrency(bytes32 currency) private pure {
         if (currency == bytes32(0)) revert InvalidCurrency();
 
         bool seenNul = false;
@@ -251,22 +268,8 @@ library MerchantRegistryLib {
                 revert InvalidCurrency();
             }
         }
-
-        validateSector(businessSector);
     }
 
-    /**
-     * @notice The business-sector rule, shared by registration and profile edits.
-     * @dev Required, and canonical-form checked for the same reason the currency
-     *      is: "Retail" followed by a NUL and junk renders as "Retail" via
-     *      fromCurrency while comparing unequal to bytes32("Retail"), so two
-     *      merchants could hold sectors that look identical and are not.
-     *
-     *      bytes32, not string: a dynamic string measured ~550 bytes of bytecode
-     *      across the storage write, the generated getter and the event, on a
-     *      contract that had 61 bytes of headroom. 31 characters covers every
-     *      real label, and fromCurrency already decodes it for display.
-     */
     /**
      * @notice Write a merchant's profile — payout handle, shop name, sector —
      *         for registration and profile edits, after the integrator has
@@ -292,6 +295,18 @@ library MerchantRegistryLib {
         m.businessSector = businessSector;
     }
 
+    /**
+     * @notice The business-sector rule, shared by registration and profile edits.
+     * @dev Required, and canonical-form checked for the same reason the currency
+     *      is: "Retail" followed by a NUL and junk renders as "Retail" via
+     *      fromCurrency while comparing unequal to bytes32("Retail"), so two
+     *      merchants could hold sectors that look identical and are not.
+     *
+     *      bytes32, not string: a dynamic string measured ~550 bytes of bytecode
+     *      across the storage write, the generated getter and the event, on a
+     *      contract that had 61 bytes of headroom. 31 characters covers every
+     *      real label, and fromCurrency already decodes it for display.
+     */
     function validateSector(bytes32 businessSector) public pure {
         if (businessSector == bytes32(0)) revert BusinessSectorRequired();
         bool sectorNul = false;

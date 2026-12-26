@@ -18,15 +18,26 @@ import { MerchantTypes } from "./MerchantTypes.sol";
  * WHAT IS COPIED
  *   shop name, currency, encrypted payout handle, business sector, frozen flag.
  * NOT copied: balances (funds stay on the old contract and are withdrawn there),
- * daily counters, links, in-flight withdrawals. A frozen merchant's `frozenAt`
+ * daily counters, the merchant's own daily limit, in-flight withdrawals. Links are
+ * looked up one by one instead (PaymentLinksLib). A frozen merchant's `frozenAt`
  * restarts at import time, so the escheat window on the new contract is
  * measured from when it first knew about them.
  *
+ * WHICH FREEZE COUNTS (V4)
+ * Support freezes on the version that is in use, also a shop whose record is still on
+ * an older one. So a shop arrives frozen if the version its record comes from has it
+ * frozen, or ANY NEWER one. An older version's freeze does not count: a newer one has
+ * lifted it. (It does if the newer record cannot be taken over, see _isCurrencyCode.) An
+ * address that is registered nowhere keeps a freeze too. Once a merchant is registered
+ * here, only this contract's own switch counts.
+ *
  * TRUST
- * The previous addresses are set once by the super-admin (see the integrator's
- * setPreviousIntegrators) and are OUR OWN earlier deployments. Reads are raw
- * staticcalls that never revert this call: an address that is not a contract,
- * reverts, or returns something unexpected is simply skipped.
+ * The previous addresses are fixed when the integrator is created (see its
+ * constructor) and are OUR OWN earlier deployments. Reads are raw
+ * staticcalls that never revert this call: a contract that reverts or returns
+ * something unexpected is simply skipped. One exception: if it says the merchant IS
+ * registered there, but the record cannot be read, the call reverts
+ * (UnreadableRecord) and can be tried again.
  *
  * VERSION TOLERANCE
  * `merchants(address)` is decoded as its leading six fields, which have the
@@ -40,23 +51,29 @@ import { MerchantTypes } from "./MerchantTypes.sol";
  * the integrator's and events are emitted from the integrator's address.
  */
 library MerchantImportLib {
-    /// @notice A merchant's record was copied from a previous integrator.
+    /// @notice A merchant's record was copied from a previous integrator. `frozen`: whether
+    ///         the merchant is frozen here now, whoever froze them.
     event MerchantImported(address indexed merchant, address indexed fromIntegrator, bool frozen);
 
     event PreviousIntegratorsSet(address[] previous);
 
-    error AlreadyRegistered();
+    /// @dev The integrator's own event, for a freeze taken over without a record.
+    event MerchantFrozen(address indexed merchant);
+
     error InvalidAddress();
+    /// @notice `previous` has a record of this merchant, but it could not be read.
+    error UnreadableRecord(address previous);
 
     bytes32 internal constant UNSPECIFIED_SECTOR = bytes32("Unspecified");
 
-    /// @notice Set the previous integrators once: 1-5 addresses, non-zero, not
-    ///         this contract. Reverts AlreadyRegistered if already set.
+    /// @notice Store the previous integrators, newest first: at most 5, each one a
+    ///         contract. Only the integrator's constructor calls this. The list can
+    ///         never change afterwards, so a mistyped address has to fail here.
     function setPrevious(address[] storage previous, address[] calldata list) public {
-        if (previous.length != 0) revert AlreadyRegistered();
-        if (list.length == 0 || list.length > 5) revert InvalidAddress();
+        if (list.length > 5) revert InvalidAddress();
         for (uint256 i = 0; i < list.length; i++) {
-            if (list[i] == address(0) || list[i] == address(this)) revert InvalidAddress();
+            // 23 bytes: a normal wallet that has delegated itself (EIP-7702).
+            if (list[i].code.length <= 23) revert InvalidAddress();
             previous.push(list[i]);
         }
         emit PreviousIntegratorsSet(list);
@@ -74,23 +91,31 @@ library MerchantImportLib {
         address merchant
     ) public returns (bool imported) {
         if (registered[merchant]) return false;
+        MerchantTypes.Merchant storage m = merchants[merchant];
         uint256 n = previous.length;
+        bool frozen; // on the version the record comes from, or on a newer one
         for (uint256 i = 0; i < n; i++) {
             address prev = previous[i];
-            if (!_isRegisteredOn(prev, merchant)) continue;
-
             (bool ok, bytes memory ret) = prev.staticcall(
                 abi.encodeWithSignature("merchants(address)", merchant)
             );
-            if (!ok || ret.length < 6 * 32) continue;
-            (
-                ,
-                bytes memory encPayoutId,
-                string memory shopName,
-                bytes32 currency,
-                ,
-                bool frozen
-            ) = abi.decode(ret, (address, bytes, string, bytes32, uint256, bool));
+            if (!ok || ret.length < 6 * 32) {
+                if (_isRegisteredOn(prev, merchant)) revert UnreadableRecord(prev);
+                continue;
+            }
+            // The freeze first, and raw: it counts even if the shop is not registered
+            // there, and an answer that is no record must not revert this call.
+            uint256 flag;
+            assembly {
+                flag := mload(add(ret, 192)) // 32 (length) + 5 * 32
+            }
+            if (flag == 1) frozen = true;
+            if (!_isRegisteredOn(prev, merchant)) continue;
+
+            (, bytes memory encPayoutId, string memory shopName, bytes32 currency, , ) = abi.decode(
+                ret,
+                (address, bytes, string, bytes32, uint256, bool)
+            );
 
             // PR #108 review: carried-over currencies are re-checked against the
             // uppercase A-Z rule. "inr" is fixed by uppercasing; a code that is
@@ -101,21 +126,28 @@ library MerchantImportLib {
             currency = _upper(currency);
             if (!frozen && !_isCurrencyCode(currency)) continue;
 
-            MerchantTypes.Merchant storage m = merchants[merchant];
             m.merchantAddr = merchant;
             m.encPayoutId = encPayoutId;
             m.shopName = shopName;
             m.currency = currency;
             m.businessSector = _sectorOn(prev, merchant);
-            if (frozen) {
-                m.isFrozen = true;
-                m.frozenAt = block.timestamp;
-            }
+            if (frozen) _freeze(m);
             registered[merchant] = true;
-            emit MerchantImported(merchant, prev, frozen);
+            emit MerchantImported(merchant, prev, m.isFrozen);
             return true;
         }
+        // Registered nowhere, but frozen all the same: signing up here is no way out.
+        if (frozen && _freeze(m)) emit MerchantFrozen(merchant);
         return false;
+    }
+
+    /// @dev Freezes `m` unless it is frozen here already: the 90 days of a running
+    ///      freeze never start again.
+    function _freeze(MerchantTypes.Merchant storage m) private returns (bool changed) {
+        if (m.isFrozen) return false;
+        m.isFrozen = true;
+        m.frozenAt = block.timestamp;
+        return true;
     }
 
     /// @dev Lowercase a-z → A-Z, so a record imported from an integrator that

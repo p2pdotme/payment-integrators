@@ -1,287 +1,163 @@
-import { ethers, network } from "hardhat";
-import { applyRoles, logsProviderFor, planRoles } from "./lib/copyRoles";
-import { checkMultisig, MAINNET_CHAIN_IDS } from "./lib/superAdmin";
-
-/** Deploys PaymentLinksLib and returns its address, for linking. */
-async function deployPaymentLinksLib(): Promise<string> {
-  const Lib = await ethers.getContractFactory("PaymentLinksLib");
-  const lib = await Lib.deploy();
-  await lib.waitForDeployment();
-  const address = await lib.getAddress();
-  // Printed because two separate steps need it and neither can proceed
-  // without it: Basescan verification of the integrator, and the whitelist
-  // request, which has to list both deployed addresses.
-  console.log(`PaymentLinksLib deployed: ${address}`);
-  return address;
-}
-
 /**
- * Deploys every library MerchantTerminalIntegrator links against, and returns
- * the map getContractFactory wants.
+ * Deploys the V4 merchant terminal (the logic is in scripts/lib/deployTerminal.ts).
  *
- * There are three now, not one. The integrator reached the EIP-170 ceiling, so
- * the registration codecs (MerchantRegistryLib) and the settlement-bucket fund
- * helpers (SettlementLib) moved out alongside the payment-link lifecycle. A
- * deploy that links only PaymentLinksLib fails with "missing links".
- */
-async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
-  const out: Record<string, string> = {
-    PaymentLinksLib: await deployPaymentLinksLib(),
-  };
-  for (const name of ["MerchantRegistryLib", "SettlementLib", "MerchantImportLib"]) {
-    const F = await ethers.getContractFactory(name);
-    const c = await F.deploy();
-    await c.waitForDeployment();
-    out[name] = await c.getAddress();
-    // Every library address is needed for the whitelist request and explorer
-    // verification, not only PaymentLinksLib.
-    console.log(`${name} deployed: ${out[name]}`);
-  }
-  return out;
-}
-
-/**
- * Deploy MerchantTerminalIntegrator + the SimpleERC721Client price source.
- *
- * INTERNAL CUSTODY: the integrator custodies ALL merchant USDC itself — there is
- * no separate vault. USDC swept from a merchant proxy on BUY completion lands on
- * the integrator's own balance, and withdrawals pay out from it. Keeping funds and
- * accounting in ONE contract makes the solvency invariant a local property
- * (usdc.balanceOf(integrator) >= totalOwed) and makes upgrades safe with NO
- * cross-contract fund migration: a replacement is a fresh deploy, the OLD
- * integrator stays live holding its own funds + records for merchants to drain,
- * and dormant leftovers are recovered via adminEscheat.
- *
- * Usage:
  *   npx hardhat run scripts/deploy-merchant-terminal.ts --network baseSepolia
  *
- * Env:
- *   DIAMOND_ADDRESS, USDC_ADDRESS       (required)
- *   EXTRA_OWNERS                        (optional) comma-separated addresses, each
- *                                       seeded as a full-access owner alongside the
- *                                       deployer. For production, hand the
- *                                       super-admin to a multisig via
- *                                       transferSuperAdmin AFTER deploy (H-3).
+ * The wallet that deploys only pays the gas. It has no power afterwards: the Safe is the
+ * super-admin from the first second, so every setting is made by the Safe, in one batch
+ * that two people sign (scripts/v4-safe-setup.ts). That is why the Safe is checked first,
+ * and why nothing is deployed when the check fails.
  *
- * The client's product 2 is priced at 1e-6 USDC/unit (one 6-decimal unit), so the
- * on-chain `quantity` IS the plain 6-dec USDC amount — the POS sizes quantity in
- * full 6-dec units (no cent-snapping), which lands the customer's charged fiat on
- * the exact quote with zero rounding drift (ISSUE-fiat-decimal-drift.md, Option B).
+ * Run it from a new clone, made with `git clone -c core.autocrlf=false`. A hash of the source
+ * text is in the code, and git on Windows can change the line ends without that setting. Then
+ * nobody could check the code from another clone, so the script stops before it sends anything.
+ *
+ * You can stop this script at any time and run it again with the same wallet: it finds
+ * what is already deployed and goes on from there. It sends nothing a second time.
+ *
+ * Environment (names only, see docs/integrators/merchant-terminal.env.example):
+ *   DIAMOND_ADDRESS, USDC_ADDRESS
+ *   SAFE_ADDRESS           the Safe: exactly 2 signatures needed, no modules, no guard
+ *   SAFE_OWNERS            the four people's wallets, comma-separated. The Safe must have
+ *                          exactly these owners
+ *   PREVIOUS_INTEGRATORS   comma-separated, NEWEST FIRST, at most five. Their merchants are
+ *                          carried over. This list can NEVER be changed later. "none" for
+ *                          a first deployment
+ *   PREVIOUS_ROUTER        the Router of the newest previous integrator, so that its payment
+ *                          links keep working. "none" if it has no Router
+ *   SAFE_SINGLETON         only for a Safe version the script does not know: the contract
+ *                          its code comes from, after you found it on the Safe team's list
+ *   RELAX_SAFE_CHECK=1     testnets only: problems with the Safe become warnings
+ *   DEPLOY_AGAIN=1         this wallet has the same contract with other settings, and you
+ *                          want one more (for example a new Router)
+ *   LOGS_RPC, LOG_CHUNK    optional: another RPC for past events, blocks per request
+ *
+ * It reads old states of the chain, so the network's RPC must keep them (an archive node).
+ * Reading all past events of the newest previous integrator can take some minutes.
+ *
+ * INTERNAL CUSTODY: the integrator holds ALL merchant USDC itself, there is no vault.
+ * Money and book-keeping in one contract make "it has at least what it owes" a property
+ * of that contract alone, and a new version needs no move of money: it is a fresh
+ * deployment, and the old one stays live until its merchants have withdrawn.
  */
+import { ethers, network } from "hardhat";
+import { logsProvider, runScript } from "./lib/chain";
+import { registrationCalls } from "./lib/registration";
+import { deployMerchantTerminal } from "./lib/deployTerminal";
+import { listOf, printSafe, safeFromEnv } from "./lib/superAdmin";
 
-const DIAMOND_ADDRESS = process.env.DIAMOND_ADDRESS || "";
-const USDC_ADDRESS = process.env.USDC_ADDRESS || "";
-const EXTRA_OWNERS = (process.env.EXTRA_OWNERS || "")
-  .split(",")
-  .map((s) => s.trim())
-  .filter((s) => s.length > 0);
-
-async function main() {
-  // Validate as ADDRESSES, not just non-empty — a malformed value would
-  // otherwise die later inside an opaque ethers ABI-encode error.
-  if (!ethers.isAddress(DIAMOND_ADDRESS)) {
-    throw new Error(
-      `DIAMOND_ADDRESS env var is missing or not a valid address: "${DIAMOND_ADDRESS}"`
-    );
-  }
-  if (!ethers.isAddress(USDC_ADDRESS)) {
-    throw new Error(`USDC_ADDRESS env var is missing or not a valid address: "${USDC_ADDRESS}"`);
-  }
-  for (const o of EXTRA_OWNERS) {
-    if (!ethers.isAddress(o)) throw new Error(`EXTRA_OWNERS contains a non-address: ${o}`);
-  }
-
-  const [deployer] = await ethers.getSigners();
-  const { chainId } = await ethers.provider.getNetwork();
-
-  // The super-admin is root of trust (it sets trustedRelayer). It starts as the
-  // deployer only so this script and deploy-link-router.ts can finish setup;
-  // deploy-link-router.ts then proposes the handoff to SUPER_ADMIN_MULTISIG.
-  // On mainnet, check the multisig NOW — before spending gas on a deploy that
-  // would otherwise be left with a single-key root.
-  const MULTISIG = process.env.SUPER_ADMIN_MULTISIG || "";
-  if (MULTISIG || MAINNET_CHAIN_IDS.has(chainId)) {
-    if (!MULTISIG) {
-      throw new Error(
-        "Mainnet deploy refused: set SUPER_ADMIN_MULTISIG. The super-admin sets trustedRelayer " +
-          "(root of trust) and must be a multisig, not the deployer key."
-      );
-    }
-    const ms = await checkMultisig(ethers.provider, MULTISIG, {
-      chainId,
-      allowSingleSigner: !!process.env.ALLOW_SINGLE_SIGNER,
-      deployer: deployer.address,
-    });
-    console.log(
-      `Super-admin will be handed to multisig ${ms.address} (${ms.threshold}-of-${ms.owners.length})`
-    );
-  }
-  console.log("Deployer (first owner + super-admin):", await deployer.getAddress());
-  console.log("Diamond:", DIAMOND_ADDRESS);
-  console.log("USDC:", USDC_ADDRESS);
-  console.log("Extra owners:", EXTRA_OWNERS.length ? EXTRA_OWNERS.join(", ") : "(none)");
-  console.log("");
-
-  // 1. Integrator (internal custody). Deployer + any extra owners each get full
-  //    access; the deployer is also the super-admin (hand off to a multisig later).
-  console.log("Deploying MerchantTerminalIntegrator (internal custody)...");
-  const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-    libraries: await deployMerchantTerminalLibs(),
-  });
-  const integrator = await Integrator.deploy(DIAMOND_ADDRESS, USDC_ADDRESS, EXTRA_OWNERS);
-  await integrator.deploymentTransaction()?.wait(3);
-  const address = await integrator.getAddress();
-  const code = await ethers.provider.getCode(address);
-  if (code === "0x" || code.length <= 2) throw new Error(`No code at ${address}`);
-
-  // L-1 (audit): the integrator's immutable `usdc` is load-bearing — UserProxy's
-  // USDC-sweep block resolves the token live via IUsdcSource(integrator()).usdc(),
-  // and a prior MerchantTerminal deploy was once bound to the WRONG token. Assert
-  // the constructor actually pinned the token we passed (catches an arg mix-up or
-  // an address(0) that slipped the constructor guard) BEFORE anyone relies on it.
-  const boundDiamond: string = await integrator.diamond();
-  const boundUsdc: string = await integrator.usdc();
-  if (boundUsdc.toLowerCase() !== USDC_ADDRESS.toLowerCase()) {
-    throw new Error(
-      `integrator.usdc() (${boundUsdc}) != USDC_ADDRESS (${USDC_ADDRESS}) — wrong token bound. ABORT.`
-    );
-  }
-  if (boundDiamond.toLowerCase() !== DIAMOND_ADDRESS.toLowerCase()) {
-    throw new Error(
-      `integrator.diamond() (${boundDiamond}) != DIAMOND_ADDRESS (${DIAMOND_ADDRESS}) — wrong Diamond bound. ABORT.`
-    );
-  }
-
-  // 1b. Previous integrators (newest first), so their merchants are carried over
-  //     instead of registering again — and arrive frozen if frozen there. This
-  //     can be set ONLY ONCE, so it happens here, at deployment, from
-  //     PREVIOUS_INTEGRATORS (comma-separated). Leave it empty for a first-ever
-  //     deployment with no predecessors.
-  const PREVIOUS = (process.env.PREVIOUS_INTEGRATORS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (PREVIOUS.length) {
-    for (const p of PREVIOUS) {
-      if (!ethers.isAddress(p)) throw new Error(`PREVIOUS_INTEGRATORS: not an address: ${p}`);
-      if ((await ethers.provider.getCode(p)) === "0x")
-        throw new Error(`PREVIOUS_INTEGRATORS: no contract at ${p}`);
-    }
-    console.log(`Setting previous integrators (newest first): ${PREVIOUS.join(", ")}`);
-    await (await (integrator as any).setPreviousIntegrators(PREVIOUS)).wait(2);
-
-    // 1c. Carry over every admin role and owner from the previous integrators, so
-    //     nobody has to be re-granted by hand. Current state only: an admin who
-    //     was revoked there is not copied. Needs the super-admin, so it runs now,
-    //     before the multisig handoff.
-    console.log("Copying admin roles and owners from previous integrators…");
-    const plan = await planRoles(
-      ethers.provider,
-      PREVIOUS,
-      deployer.address,
-      Number(process.env.LOG_CHUNK || 1000),
-      console.log,
-      logsProviderFor(chainId, ethers.provider)
-    );
-    await applyRoles(integrator as any, plan, console.log);
-    console.log(`  ${plan.length} address(es) carried over.`);
-  } else {
-    console.log("No PREVIOUS_INTEGRATORS — merchants must register on this integrator.");
-  }
-
-  // 2. Price source.
-  console.log("Deploying SimpleERC721Client (price source)...");
-  const Client = await ethers.getContractFactory("SimpleERC721Client");
-  const client = await Client.deploy(address, USDC_ADDRESS, "Merchant Terminal Item", "MTI");
-  await client.deploymentTransaction()?.wait(3);
-  const clientAddress = await client.getAddress();
-
-  // Product 2 priced at the SMALLEST USDC unit (1 = 1e-6 USDC). The integrator
-  // computes total = getProductPrice(2) * quantity, so a unit price of 1 makes
-  // `quantity` a plain 6-decimal USDC amount — the order can land on ANY 6-dec
-  // value, not just whole cents. This removes the fiat-decimal drift at the
-  // source: a round ₹250 quote maps to a USDC amount whose fiat rounds to
-  // ₹250.00 (was 0.01-USDC granularity → ~₹0.91 grid → ₹249.57). See
-  // ISSUE-fiat-decimal-drift.md (Option B). The frontend sizes `quantity` in
-  // full 6-dec units to match (no cent-snapping).
-  console.log("Pricing product 2 at 1e-6 USDC/unit (full 6-decimal precision)...");
-  await (await client.setProductPrice(2, 1)).wait(3);
-
-  const proxyImpl = await integrator.proxyImpl();
-  const runtimeBytecodeHash = ethers.keccak256(code);
-
-  console.log("");
-  console.log("=== Deployment Summary ===");
-  console.log(`Integrator (custody):  ${address}`);
-  console.log(`proxyImpl (pinned):    ${proxyImpl}`);
-  console.log(`Price client:          ${clientAddress}`);
-  console.log(`Diamond:               ${await integrator.diamond()}`);
-  console.log(`USDC:                  ${await integrator.usdc()}`);
-  console.log(`Super-admin:           ${await integrator.superAdmin()}`);
-  console.log(`Owners (count):        ${(await integrator.ownerCount()).toString()}`);
-  console.log(
-    `PER_TX_CAP:            ${ethers.formatUnits(await integrator.perTxCap(ethers.encodeBytes32String("INR")), 6)} USDC`
-  );
-  console.log(`DAILY_TX_LIMIT:        ${(await integrator.dailyLimit()).toString()} per day`);
-  const [minD, maxD, minC, maxC] = await integrator.limitBounds();
-  console.log(
-    `LIMIT RANGE:           ${minD}-${maxD} orders/day, ${ethers.formatUnits(minC, 6)}-${ethers.formatUnits(maxC, 6)} USDC/sale` +
-      ` (owners lower it and only the super-admin raises it, with setLimitBounds; MANAGER moves limits inside it)`
-  );
-  const settlement = await integrator.settlementPeriod();
-  console.log(
-    `SETTLEMENT_PERIOD:     ${settlement.toString()} seconds (${(Number(settlement) / 60).toString()} min)`
-  );
-  console.log(`Runtime bytecode hash: ${runtimeBytecodeHash}`);
-  console.log("");
-  console.log("Next steps:");
-  console.log("  0. (L-1) CONFIRM the USDC above is the CANONICAL token for this chain (Base");
-  console.log("     Sepolia: 0x036CbD53842c5426634e7929541eC2318f3dCF7e; Base mainnet:");
-  console.log("     0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913). The constructor pinned it as");
-  console.log("     immutable and this script already asserted usdc()==USDC_ADDRESS, but the");
-  console.log("     RIGHT-token check is manual — a valid-but-wrong ERC-20 would still pass.");
-  console.log("  1. Verify on the explorer (hardhat-verify can't take an ARRAY constructor");
-  console.log("     arg inline — write it to a --constructor-args module):");
-  console.log("       // verify-args.js");
-  console.log(
-    `       module.exports = ["${DIAMOND_ADDRESS}", "${USDC_ADDRESS}", ${JSON.stringify(EXTRA_OWNERS)}];`
-  );
-  console.log(
-    `     integrator: npx hardhat verify --network ${network.name} --constructor-args verify-args.js ${address}`
-  );
-  console.log(
-    `     client:     npx hardhat verify --network ${network.name} ${clientAddress} ${address} ${USDC_ADDRESS} "Merchant Terminal Item" "MTI"`
-  );
-  console.log("  2. File the whitelist request (docs/WHITELISTING.md):");
-  console.log(`       integrator             = ${address}`);
-  console.log(`       proxyImpl              = ${proxyImpl}`);
-  console.log(
-    "       usdcThroughIntegrator  = FALSE  (Diamond pays the merchant proxy; onOrderComplete pulls into the integrator)"
-  );
-  console.log("  3. Point backend/frontend env at the integrator + client addresses:");
-  console.log("       NEXT_PUBLIC_CONTRACT_ADDRESS = this integrator");
-  console.log("       NEXT_PUBLIC_CLIENT_ADDRESS   = this price client");
-  console.log("     IF THIS IS AN UPGRADE (replacing a live integrator), also set the OLD");
-  console.log("     integrator as NEXT_PUBLIC_PREV_CONTRACT_ADDRESS so the withdraw page");
-  console.log("     shows a 'Previous terminal balance' card and merchants can drain funds");
-  console.log("     still held on the old contract (incl. balances that unlock AFTER the");
-  console.log("     switch). Clear it once the old contract is fully drained/retired.");
-  console.log("  4. Deploy the LinkRouter from THIS deployer key (it sets trustedRelayer, a");
-  console.log("     super-admin power), passing the multisig so it proposes the handoff:");
-  console.log(
-    `       INTEGRATOR=${address} SUPER_ADMIN_MULTISIG=${MULTISIG || "0x<safe>"} npx hardhat run scripts/deploy-link-router.ts --network ${network.name}`
-  );
-  console.log(
-    "     then submit the printed Safe batch (acceptSuperAdmin + removeOwner(deployer))."
-  );
-  console.log("  5. UPGRADE (later): deploy a fresh integrator for NEW orders; leave THIS one");
-  console.log("     live so merchants drain their balances from it. No fund migration exists");
-  console.log("     or is needed — dormant leftovers are recovered via adminEscheat.");
+/** An unset variable is a mistake. "none" is a decision. */
+function decided(name: string): string {
+  const value = (process.env[name] || "").trim();
+  if (!value) throw new Error(`Set ${name}, or "none" if there is none`);
+  return value === "none" ? "" : value;
 }
 
-main()
-  .then(() => process.exit(0))
-  .catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
+export async function main() {
+  const [signer] = await ethers.getSigners();
+  if (!signer) throw new Error("there is no wallet to send with: see hardhat.config.ts");
+  const { chainId } = await ethers.provider.getNetwork();
+  const previous = listOf(decided("PREVIOUS_INTEGRATORS"));
+  const input = {
+    diamond: process.env.DIAMOND_ADDRESS || "",
+    usdc: process.env.USDC_ADDRESS || "",
+    ...safeFromEnv(),
+    previous,
+    previousRouter: decided("PREVIOUS_ROUTER") || ethers.ZeroAddress,
+    again: process.env.DEPLOY_AGAIN === "1",
+    logs: await logsProvider(chainId, ethers.provider),
+    chunk: process.env.LOG_CHUNK ? Number(process.env.LOG_CHUNK) : undefined,
+  };
+  console.log(`Network     ${network.name} (chain ${chainId})`);
+  console.log(`Wallet      ${signer.address}, only pays the gas\n`);
+
+  const d = await deployMerchantTerminal(signer, input);
+
+  console.log("\n=== Deployed, read back and compared ===");
+  console.log(`Integrator  ${d.integrator}`);
+  console.log(`Router      ${d.router}`);
+  console.log(`Price list  ${d.priceClient}`);
+  console.log(`proxyImpl   ${d.proxyImpl}`);
+  for (const [name, address] of Object.entries(d.libraries)) console.log(`  ${name}  ${address}`);
+  console.log(`Diamond     ${input.diamond}`);
+  console.log(`USDC        ${input.usdc}`);
+  console.log(`Previous    ${previous.join(", ") || "none"} (newest first)`);
+  printSafe(d.safe);
+  console.log(d.sent.length ? `Sent now    ${d.sent.join(", ")}` : "Nothing had to be sent.");
+  if (!previous.length) {
+    console.log("There is no previous integrator to compare with, so check by hand that USDC is");
+    console.log("the right token of this chain. It is fixed for ever.");
+  }
+
+  console.log("\n=== Next steps ===");
+  console.log("1. The Safe's first batch. Until two people signed it, no payment link works:");
+  console.log("     INTEGRATOR, ROUTER, JOBS_FILE and OUT, see scripts/v4-safe-setup.ts");
+
+  console.log(
+    "\n2. p2p.me registers the integrator, only after step 1. Before the Safe has set the"
+  );
+  console.log("   hold times, the money of new sales would be locked for 10 minutes only.");
+  console.log("   To the Diamond, from their side:");
+  for (const c of await registrationCalls(
+    ethers.provider,
+    input.diamond,
+    d.integrator,
+    d.proxyImpl
+  )) {
+    console.log(`     ${c.words}`);
+    console.log(`     data ${c.data}`);
+  }
+  console.log(
+    "   Last argument true = the cancel callback. Without it a cancelled order keeps its"
+  );
+  console.log("   place in the merchant's daily limit, and nothing reports it. Afterwards run");
+  console.log("   scripts/v4-safe-setup.ts once more: it says whether the registration is right.");
+
+  console.log(
+    "\n3. Verify the source code (the list has to be in a file, not on the command line):"
+  );
+  const args = JSON.stringify([input.diamond, input.usdc, d.safe.address, previous]);
+  const libs = JSON.stringify(d.libraries);
+  const verify = `npx hardhat verify --network ${network.name}`;
+  console.log(`     args.js:  module.exports = ${args};`);
+  console.log(`     libs.js:  module.exports = ${libs};`);
+  console.log(`     ${verify} --constructor-args args.js --libraries libs.js ${d.integrator}`);
+  console.log(`     ${verify} ${d.router} ${d.integrator} ${input.previousRouter}`);
+  console.log(`     ${verify} ${d.priceClient}`);
+  for (const a of Object.values(d.libraries)) console.log(`     ${verify} ${a}`);
+
+  console.log("\n4. Settings that say nothing when they are missing:");
+  console.log("   Relayer");
+  console.log(`     INTEGRATOR_ADDRESS         ${d.integrator}`);
+  console.log(`     LINK_ROUTER_ADDRESS        ${d.router}`);
+  console.log(`     CLIENT_ADDRESS             ${d.priceClient}`);
+  console.log("     PREVIOUS_CONTRACTS         the old integrators and Routers");
+  console.log("     PREVIOUS_CONTRACT_SCAN_FROM_BLOCK");
+  console.log(
+    "                                the block up to which the relayer has read them. It"
+  );
+  console.log("                                does not start on a live chain without this");
+  console.log("     LINK_KEY_MASTER            stays as it is: a new one breaks every link");
+  console.log(
+    "     ENTRYPOINT_ADDRESS, ACCOUNT_FACTORY_ADDRESS, ACCOUNT_FACTORY_KIND, BUNDLER_URL,"
+  );
+  console.log("     PAYMASTER_URL, BUNDLER_SECRET, SPONSOR_VERIFIER_SECRET (sponsoring stops");
+  console.log("     without the last one)");
+  console.log("   Bundler account");
+  console.log(
+    "     sponsored contracts        the new Router (the old one until its links are done)"
+  );
+  console.log("     server verifier            https://<relayer>/api/sponsor-check");
+  console.log("   Merchant app");
+  console.log("     NEXT_PUBLIC_CONTRACT_ADDRESS, NEXT_PUBLIC_LINK_ROUTER_ADDRESS,");
+  console.log("     NEXT_PUBLIC_CLIENT_ADDRESS");
+  console.log(
+    "     NEXT_PUBLIC_PREV_CONTRACT_ADDRESSES: the old integrators, so that merchants can"
+  );
+  console.log("     still withdraw what they have there");
+
+  console.log("\n5. V3 and older stay live. They go under the same Safe:");
+  console.log("     scripts/handoff-super-admin.ts");
+}
+
+if (require.main === module) runScript(main);

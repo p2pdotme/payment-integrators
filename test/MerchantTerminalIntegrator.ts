@@ -1,6 +1,16 @@
 import { expect } from "chai";
 import { ethers } from "hardhat";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
+import { loadFixture } from "@nomicfoundation/hardhat-network-helpers";
+import {
+  JOB,
+  actAs,
+  deployLibs,
+  deploySafe,
+  deployTerminal,
+  linkIdOf,
+  startEachTestInTheMorning,
+} from "./helpers/merchantTerminal";
 
 /**
  * Business sector, required at registration.
@@ -11,38 +21,9 @@ import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
  */
 const SECTOR = ethers.encodeBytes32String("Retail");
 
-/** Deploys PaymentLinksLib and returns its address, for linking. */
-async function deployPaymentLinksLib(): Promise<string> {
-  const Lib = await ethers.getContractFactory("PaymentLinksLib");
-  const lib = await Lib.deploy();
-  await lib.waitForDeployment();
-  return await lib.getAddress();
-}
-
-/**
- * Deploys every library MerchantTerminalIntegrator links against, and returns
- * the map `getContractFactory` wants.
- *
- * There are three now, not one. The integrator reached the EIP-170 ceiling, so
- * the registration codecs (MerchantRegistryLib) and the settlement-bucket fund
- * helpers (SettlementLib) moved out alongside the payment-link lifecycle. A
- * deploy that links only PaymentLinksLib fails with "missing links", which is
- * why this is one helper rather than three call sites per test file.
- */
-async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
-  const out: Record<string, string> = {
-    PaymentLinksLib: await deployPaymentLinksLib(),
-  };
-  for (const name of ["MerchantRegistryLib", "SettlementLib", "MerchantImportLib"]) {
-    const F = await ethers.getContractFactory(name);
-    const c = await F.deploy();
-    await c.waitForDeployment();
-    out[name] = await c.getAddress();
-  }
-  return out;
-}
-
 describe("MerchantTerminalIntegrator — registration, limits, settlement, withdrawals, security", function () {
+  startEachTestInTheMorning();
+
   let owner: SignerWithAddress;
   let merchant1: SignerWithAddress;
   let merchant2: SignerWithAddress;
@@ -59,9 +40,8 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
   const INR_CODE = "INR"; // human-readable code
   const INR = ethers.encodeBytes32String("INR"); // packed bytes32 (events)
   const DAY = 86400;
-  // Read from the deployed contract in beforeEach so the suite matches whatever
-  // SETTLEMENT_PERIOD is compiled in (30 days in prod, 10 min for the withdraw test build).
-  let SETTLEMENT = 30 * DAY;
+  // How long a sale is held: 10 minutes at the start. beforeEach reads it from the contract.
+  let SETTLEMENT: number;
   // The payout handle is stored as an OPAQUE ENCRYPTED blob (bytes) now — the raw
   // UPI/PIX handle is never on-chain in plaintext. In tests we STAND IN for real
   // client-side encryption with a keccak256 transform: deterministic (so a value
@@ -77,7 +57,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
   const PK = "04" + "ab".repeat(64);
 
   beforeEach(async function () {
-    [owner, merchant1, merchant2, attacker] = await ethers.getSigners();
+    [, merchant1, merchant2, attacker] = await ethers.getSigners();
 
     const MockUSDC = await ethers.getContractFactory("MockUSDC");
     mockUsdc = await MockUSDC.deploy();
@@ -86,14 +66,11 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     mockDiamond = await MockDiamond.deploy(await mockUsdc.getAddress());
 
     // Internal custody: the integrator holds all merchant USDC itself — no vault.
-    const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-      libraries: await deployMerchantTerminalLibs(),
-    });
-    integrator = await Integrator.deploy(
+    // `owner` is the Safe here: the one address with every power (V4).
+    ({ integrator, safe: owner } = await deployTerminal(
       await mockDiamond.getAddress(),
-      await mockUsdc.getAddress(),
-      [] // extra owners (deployer is always the first owner)
-    );
+      await mockUsdc.getAddress()
+    ));
     SETTLEMENT = Number(await integrator.settlementPeriod());
 
     const Client = await ethers.getContractFactory("SimpleERC721Client");
@@ -133,6 +110,26 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
   async function increaseTime(seconds: number) {
     await ethers.provider.send("evm_increaseTime", [seconds]);
     await ethers.provider.send("evm_mine", []);
+  }
+
+  /** When money credited at `at` is free: after the hold, rounded UP to a step of hold/64 + 1 s. */
+  function unlockTime(at: number, hold: number): bigint {
+    const step = BigInt(Math.floor(hold / 64) + 1);
+    return ((BigInt(at + hold) + step - 1n) / step) * step;
+  }
+
+  /** The shop's proxy. It makes every call to p2p.me, and its event Executed has the whole call. */
+  async function shopProxy(merchant: SignerWithAddress): Promise<any> {
+    return ethers.getContractAt("UserProxy", await integrator.proxyAddress(merchant.address));
+  }
+
+  /** One call to p2p.me, as the bytes it has to get. */
+  const p2pCall = (fn: string, args: unknown[]): string =>
+    mockDiamond.interface.encodeFunctionData(fn, args);
+
+  /** A second Safe to hand the super-admin role to: only a contract can accept it. */
+  async function otherSafe(): Promise<SignerWithAddress> {
+    return actAs(await (await deploySafe()).getAddress());
   }
 
   async function depositFor(
@@ -210,6 +207,20 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     await expect(
       integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", "", SECTOR)
     ).to.be.revertedWithCustomError(integrator, "InvalidCurrency");
+  });
+
+  it("2b-ii. a currency code has at most 31 letters and no zero byte, not even at its end", async function () {
+    const signUp = (code: string) =>
+      integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", code, SECTOR);
+    const longest = "A".repeat(31);
+    for (const code of [longest + "A", longest + "AA", "IN\0R", "INR\0", "\0INR"]) {
+      await expect(signUp(code), JSON.stringify(code)).to.be.revertedWithCustomError(
+        integrator,
+        "InvalidCurrency"
+      );
+    }
+    await signUp(longest);
+    expect(await integrator.getMerchantCurrency(merchant1.address)).to.equal(longest);
   });
 
   it("2c. a Brazil merchant registers with BRL + (encrypted) PIX and reads it back", async function () {
@@ -428,11 +439,11 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       .be.reverted;
   });
 
-  it("3c. admin can change the daily limit on-chain (no redeploy)", async function () {
+  it("3c. the Safe can change the daily limit on-chain (no redeploy)", async function () {
     await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop", INR_CODE, SECTOR);
     const diamond = await diamondSigner();
-    expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(25n);
-    // admin lowers to 2
+    expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(5n); // the start limit
+    // the Safe lowers to 2
     await expect(integrator.connect(owner).setDailyLimit(2))
       .to.emit(integrator, "DailyLimitSet")
       .withArgs(2);
@@ -442,7 +453,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     await expect(
       integrator.connect(diamond).validateOrder(merchant1.address, UNIT_PRICE, INR)
     ).to.be.revertedWithCustomError(integrator, "DailyLimitReached"); // 3rd blocked at limit 2
-    // admin raises it up to the range's max (25 to start)…
+    // the Safe raises it up to the range's max (25 to start)…
     await integrator.connect(owner).setDailyLimit(25);
     expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(25n);
     // …and past it once the range is widened (setLimitBounds, no redeploy).
@@ -454,14 +465,14 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     await integrator.connect(owner).setDailyLimit(1000);
     expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(1000n);
     await integrator.connect(diamond).validateOrder(merchant1.address, UNIT_PRICE, INR); // 3rd now fine
-    // guards: zero rejected, non-admin rejected
+    // guards: zero rejected, anyone but the Safe rejected
     await expect(integrator.connect(owner).setDailyLimit(0)).to.be.revertedWithCustomError(
       integrator,
       "LimitOutOfBounds"
     );
     await expect(integrator.connect(attacker).setDailyLimit(10)).to.be.revertedWithCustomError(
       integrator,
-      "NotAuthorized"
+      "OnlySuperAdmin"
     );
   });
 
@@ -479,6 +490,9 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     beforeEach(async function () {
       await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", INR_CODE, SECTOR);
       await integrator.connect(merchant2).registerMerchant(UPI_2, "Shop Two", INR_CODE, SECTOR);
+      // 25, not the start limit 5: some own limits below are 5, and must not be
+      // mistaken for the global one.
+      await integrator.setDailyLimit(25);
     });
 
     it("lets one merchant go past the global limit while everyone else stays on it", async function () {
@@ -522,7 +536,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(4n);
     });
 
-    it("must stay under the owners' per-merchant ceiling; lowering it pulls every own limit in at once", async function () {
+    it("must stay under the Safe's per-merchant ceiling; lowering it pulls every own limit in at once", async function () {
       expect(await integrator.merchantDailyCeiling()).to.equal(25n); // starts at DAILY_TX_LIMIT
       await expect(
         integrator.setMerchantDailyLimit(merchant1.address, 26)
@@ -532,7 +546,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         .withArgs(100);
       await integrator.setMerchantDailyLimit(merchant1.address, 80);
       expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(80n);
-      // An owner lowers the ceiling in an emergency: the merchant's own limit
+      // The Safe lowers the ceiling in an emergency: the merchant's own limit
       // obeys it straight away, with no admin having to find and reset it.
       await integrator.setMerchantDailyCeiling(10);
       expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(10n);
@@ -548,12 +562,12 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     });
 
     it("review round 3, note 1: one merchant above the global maximum does not widen the global range", async function () {
-      await integrator.setMerchantDailyCeiling(100); // the super-admin (owner) raises it
-      await integrator.setRole(attacker.address, 3); // a MANAGER
+      await integrator.setMerchantDailyCeiling(100); // the Safe raises it
+      await integrator.setRoles(attacker.address, JOB.MANAGER);
       await integrator.connect(attacker).setMerchantDailyLimit(merchant1.address, 100);
       expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(100n);
       // The global limit, and every other merchant, still stop at maxDaily (25).
-      await expect(integrator.connect(attacker).setDailyLimit(100)).to.be.revertedWithCustomError(
+      await expect(integrator.setDailyLimit(100)).to.be.revertedWithCustomError(
         integrator,
         "LimitOutOfBounds"
       );
@@ -561,16 +575,15 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       expect((await integrator.limitBounds())[1]).to.equal(25n);
     });
 
-    it("only the super-admin raises the ceiling; any owner lowers it; never below minDaily", async function () {
-      await integrator.addOwner(attacker.address); // an owner, not the super-admin
-      await expect(
-        integrator.connect(attacker).setMerchantDailyCeiling(30)
-      ).to.be.revertedWithCustomError(integrator, "RaiseNeedsSuperAdmin");
-      await integrator.connect(attacker).setMerchantDailyCeiling(20);
-      expect(await integrator.merchantDailyCeiling()).to.equal(20n);
-      await expect(
-        integrator.connect(merchant1).setMerchantDailyCeiling(10)
-      ).to.be.revertedWithCustomError(integrator, "OnlyOwner");
+    it("only the Safe raises or lowers the ceiling; never below minDaily", async function () {
+      await integrator.setRoles(attacker.address, JOB.ALL); // every job there is
+      for (const ceiling of [30, 20]) {
+        await expect(
+          integrator.connect(attacker).setMerchantDailyCeiling(ceiling)
+        ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
+        await integrator.setMerchantDailyCeiling(ceiling);
+        expect(await integrator.merchantDailyCeiling()).to.equal(ceiling);
+      }
       await integrator.setLimitBounds(5, 25, USDC(1), USDC(100));
       await expect(integrator.setMerchantDailyCeiling(4)).to.be.revertedWithCustomError(
         integrator,
@@ -578,21 +591,21 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       );
     });
 
-    it("MANAGER and above only, and never the zero address", async function () {
-      await expect(
-        integrator.connect(attacker).setMerchantDailyLimit(merchant1.address, 5)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
-      await integrator.setRole(attacker.address, 2); // SUPPORT: can freeze, not set limits
-      await expect(
-        integrator.connect(attacker).setMerchantDailyLimit(merchant1.address, 5)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
-      await integrator.setRole(attacker.address, 3); // MANAGER
+    it("needs the MANAGER job, and never takes the zero address", async function () {
+      await expect(integrator.connect(attacker).setMerchantDailyLimit(merchant1.address, 5))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.MANAGER);
+      await integrator.setRoles(attacker.address, JOB.ALL ^ JOB.MANAGER); // every other job
+      await expect(integrator.connect(attacker).setMerchantDailyLimit(merchant1.address, 5))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.MANAGER);
+      await integrator.setRoles(attacker.address, JOB.MANAGER);
       await integrator.connect(attacker).setMerchantDailyLimit(merchant1.address, 5);
       expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(5n);
       // A merchant cannot set their own.
-      await expect(
-        integrator.connect(merchant1).setMerchantDailyLimit(merchant1.address, 20)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
+      await expect(integrator.connect(merchant1).setMerchantDailyLimit(merchant1.address, 20))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.MANAGER);
       await expect(
         integrator.setMerchantDailyLimit(ethers.ZeroAddress, 5)
       ).to.be.revertedWithCustomError(integrator, "InvalidMerchant");
@@ -616,21 +629,21 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     });
   });
 
-  it("4. validateOrder reverts on the 26th transaction in the same day (25/day limit)", async function () {
+  it("4. validateOrder reverts on the 6th transaction in the same day (5/day at the start)", async function () {
     await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", INR_CODE, SECTOR);
     const diamond = await diamondSigner();
-    // Drive 25 validated orders via the Diamond (cheaper than 25 full placeOrders).
-    for (let i = 0; i < 25; i++) {
+    // Drive 5 validated orders via the Diamond (cheaper than 5 full placeOrders).
+    for (let i = 0; i < 5; i++) {
       await integrator.connect(diamond).validateOrder(merchant1.address, UNIT_PRICE, INR);
     }
-    expect((await integrator.getDailyTxInfo(merchant1.address))[0]).to.equal(25);
-    // 26th reverts
+    expect((await integrator.getDailyTxInfo(merchant1.address))[0]).to.equal(5);
+    // 6th reverts
     await expect(
       integrator.connect(diamond).validateOrder(merchant1.address, UNIT_PRICE, INR)
     ).to.be.revertedWithCustomError(integrator, "DailyLimitReached");
   });
 
-  it("3b. owner can set a per-currency cap for a NEW country (no redeploy needed)", async function () {
+  it("3b. the Safe can set a per-currency cap for a NEW country (no redeploy needed)", async function () {
     // Register the merchant IN the new currency so the override applies to them
     // (the cap keys off the merchant's registered currency).
     await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", "MXN", SECTOR);
@@ -638,7 +651,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     const MXN = ethers.encodeBytes32String("MXN");
     // Default: a new currency gets 100 USDC with NO contract change.
     expect(await integrator.perTxCap(MXN)).to.equal(USDC(100));
-    // Owner tunes MXN to 75 USDC on-chain (admin dashboard).
+    // The Safe tunes MXN to 75 USDC on-chain.
     await expect(integrator.connect(owner).setPerTxCap(MXN, USDC(75)))
       .to.emit(integrator, "PerTxCapSet")
       .withArgs(MXN, USDC(75));
@@ -652,10 +665,10 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     // Clearing (cap=0) falls back to the default 100.
     await integrator.connect(owner).setPerTxCap(MXN, 0);
     expect(await integrator.perTxCap(MXN)).to.equal(USDC(100));
-    // Non-manager cannot set caps.
+    // Nobody else can set caps.
     await expect(
       integrator.connect(attacker).setPerTxCap(MXN, USDC(1))
-    ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
+    ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
   });
 
   it("5. daily count resets after one day", async function () {
@@ -669,13 +682,13 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
 
   // ─── 6 + 7: Completion and balances ────────────────────────────────
 
-  it("6. onOrderComplete creates the correct bucket with unlock = completion + SETTLEMENT_PERIOD", async function () {
+  it("6. onOrderComplete creates the correct bucket with unlock = completion + SETTLEMENT_PERIOD, rounded up to a step", async function () {
     await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", INR_CODE, SECTOR);
     const orderId = await placeOrder(merchant1, 2);
     const tx = await mockDiamond.simulateOrderComplete(orderId);
     const receipt = await tx.wait();
     const block = await ethers.provider.getBlock(receipt.blockNumber);
-    const expectedUnlock = BigInt(block!.timestamp) + BigInt(SETTLEMENT);
+    const expectedUnlock = unlockTime(block!.timestamp, SETTLEMENT);
 
     await expect(tx)
       .to.emit(integrator, "OrderCompleted")
@@ -745,7 +758,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     const receipt = await tx.wait();
     const blk = await ethers.provider.getBlock(receipt!.blockNumber);
     const buckets = await integrator.getMerchantBuckets(merchant2.address);
-    expect(buckets[buckets.length - 1].unlockTimestamp).to.equal(BigInt(blk!.timestamp) + 1800n); // BRL override, not the 1200 global
+    expect(buckets[buckets.length - 1].unlockTimestamp).to.equal(unlockTime(blk!.timestamp, 1800)); // BRL override, not the 1200 global
 
     // ── clear the BRL override (period 0) → falls back to global again ──
     await expect(integrator.setLockPeriod(BRL, 0))
@@ -754,46 +767,53 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     expect(await integrator.lockPeriod(BRL)).to.equal(1200);
   });
 
-  it("6b. PAUSE break-glass: halts NEW activity but NOT recovery; owner-only; no-op guarded", async function () {
+  it("6b. PAUSE break-glass: stops NEW payments and links, NOT withdrawals or recovery; no-op guarded", async function () {
     // depositFor registers merchant1 and funds an unlocked balance to withdraw
     await depositFor(merchant1, UPI_1, 3); // 30
     await increaseTime(SETTLEMENT + 100);
 
     expect(await integrator.paused()).to.equal(false);
-    // access control: only an owner can pause; a plain merchant / non-owner cannot
-    await expect(integrator.connect(merchant1).pause()).to.be.revertedWithCustomError(
-      integrator,
-      "OnlyOwner"
-    );
-    await expect(integrator.connect(attacker).pause()).to.be.revertedWithCustomError(
-      integrator,
-      "OnlyOwner"
-    );
+    // access control: PAUSER or the Safe; a plain merchant / a stranger cannot
+    for (const who of [merchant1, attacker]) {
+      await expect(integrator.connect(who).pause())
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.PAUSER);
+    }
     // unpause when not paused is a no-op guard
     await expect(integrator.unpause()).to.be.revertedWithCustomError(integrator, "PauseUnchanged");
 
-    // pause (any owner) — emits with the caller
+    // pause (here the Safe); the event names the caller
     await expect(integrator.pause()).to.emit(integrator, "PausedSet").withArgs(owner.address);
     expect(await integrator.paused()).to.equal(true);
     // double-pause is a no-op guard
     await expect(integrator.pause()).to.be.revertedWithCustomError(integrator, "PauseUnchanged");
 
-    // NEW activity is halted: place order + both fiat withdrawals + USDC withdrawal
+    // NEW payments are stopped: a counter sale and a new payment link
     await expect(
       integrator
         .connect(merchant1)
         .userPlaceOrder(await erc721Client.getAddress(), PRODUCT_ID, 1, INR, 1, "")
     ).to.be.revertedWithCustomError(integrator, "Paused");
     await expect(
-      integrator.connect(merchant1).withdrawFiat(USDC(5), 1, PK, "")
+      integrator.connect(merchant1).createLink(1, USDC(5), INR, 0, 0, "0x")
     ).to.be.revertedWithCustomError(integrator, "Paused");
-    await expect(
-      integrator.connect(merchant1).withdrawFiatIn(USDC(5), 1, INR, PK)
-    ).to.be.revertedWithCustomError(integrator, "Paused");
-    await expect(integrator.connect(merchant1).withdrawUSDC(USDC(5))).to.be.revertedWithCustomError(
-      integrator,
-      "Paused"
-    );
+
+    // V4: merchants can still take their money out, in all three ways. The first
+    // bank payout is cancelled and comes back, which also frees the way for the next.
+    await expect(integrator.connect(merchant1).withdrawUSDC(USDC(5)))
+      .to.emit(integrator, "WithdrawalUSDC")
+      .withArgs(merchant1.address, USDC(5));
+    const sellId = await mockDiamond.nextOrderId();
+    await expect(integrator.connect(merchant1).withdrawFiat(USDC(5), 1, PK, ""))
+      .to.emit(integrator, "WithdrawalFiat")
+      .withArgs(merchant1.address, sellId, INR, USDC(5));
+    await mockDiamond.cancelSellOrder(sellId);
+    await expect(integrator.reconcileWithdrawal(sellId))
+      .to.emit(integrator, "WithdrawalReconciled")
+      .withArgs(merchant1.address, sellId, USDC(5));
+    await expect(integrator.connect(merchant1).withdrawFiatIn(USDC(5), 1, INR, PK))
+      .to.emit(integrator, "WithdrawalFiat")
+      .withArgs(merchant1.address, sellId + 1n, INR, USDC(5));
 
     // RECOVERY / admin paths still work while paused — freeze is a safety action
     // and config is unaffected, so an incident can be wound down while paused.
@@ -807,13 +827,18 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     );
     await expect(integrator.setDailyLimit(20)).to.emit(integrator, "DailyLimitSet");
 
-    // unpause resumes activity
+    // only the Safe ends it; new payments work again
+    await expect(integrator.connect(attacker).unpause()).to.be.revertedWithCustomError(
+      integrator,
+      "OnlySuperAdmin"
+    );
     await expect(integrator.unpause()).to.emit(integrator, "UnpausedSet").withArgs(owner.address);
     expect(await integrator.paused()).to.equal(false);
-    await expect(integrator.connect(merchant1).withdrawUSDC(USDC(5))).to.emit(
-      integrator,
-      "WithdrawalUSDC"
-    );
+    await expect(
+      integrator
+        .connect(merchant1)
+        .userPlaceOrder(await erc721Client.getAddress(), PRODUCT_ID, 1, INR, 1, "")
+    ).to.emit(integrator, "OrderPlaced");
   });
 
   it("7. getMerchantBalance is correct after a deposit", async function () {
@@ -829,14 +854,14 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
 
   // ─── 8–11: Withdrawal gating ───────────────────────────────────────
 
-  it("8. withdrawINR reverts before the 30-day settlement", async function () {
+  it("8. withdrawFiat reverts while the sale is still held", async function () {
     await depositFor(merchant1, UPI_1, 2);
     await expect(
       integrator.connect(merchant1).withdrawFiat(USDC(20), 1, PK, "")
     ).to.be.revertedWithCustomError(integrator, "InsufficientAvailableBalance");
   });
 
-  it("9. withdrawINR succeeds after 30 days (funds the merchant proxy, places SELL order)", async function () {
+  it("9. withdrawFiat succeeds after the hold (funds the merchant proxy, places SELL order)", async function () {
     await depositFor(merchant1, UPI_1, 2);
     await increaseTime(SETTLEMENT + 3600);
 
@@ -927,6 +952,38 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     ).to.be.revertedWithCustomError(integrator, "InvalidAddress");
   });
 
+  it("9-key. withdrawFiat refuses an empty relay key, and no USDC moves", async function () {
+    await depositFor(merchant1, UPI_1, 2); // 20 USDC
+    await increaseTime(SETTLEMENT + 3600);
+    const proxy = await shopProxy(merchant1);
+    const withdraw = (key: string) =>
+      integrator.connect(merchant1).withdrawFiat(USDC(20), 1, key, "");
+    const usdc = async () => [
+      await mockUsdc.balanceOf(integrator.target),
+      await mockUsdc.balanceOf(proxy.target),
+      (await integrator.getMerchantBalance(merchant1.address)).available,
+    ];
+
+    await expect(withdraw("")).to.be.revertedWithCustomError(integrator, "InvalidAddress");
+    expect(await usdc()).to.deep.equal([USDC(20), 0n, USDC(20)]);
+    // The key is all that was missing.
+    await withdraw(PK);
+    expect(await usdc()).to.deep.equal([0n, USDC(20), 0n]);
+  });
+
+  it("9-circle. both fiat withdrawals refuse circle 0 with our own error", async function () {
+    // p2p.me has no circle 0. Without our check the call would fail there instead.
+    await depositFor(merchant1, UPI_1, 2);
+    await increaseTime(SETTLEMENT + 3600);
+    const BRL = ethers.encodeBytes32String("BRL");
+    await expect(
+      integrator.connect(merchant1).withdrawFiat(USDC(20), 0, PK, "")
+    ).to.be.revertedWithCustomError(integrator, "InvalidCircle");
+    await expect(
+      integrator.connect(merchant1).withdrawFiatIn(USDC(20), 0, BRL, PK)
+    ).to.be.revertedWithCustomError(integrator, "InvalidCircle");
+  });
+
   it("9-cross. withdrawFiatIn still caps by the merchant's OWN balance (no cross-merchant drain)", async function () {
     // m1 has 20; even choosing any currency, they can't withdraw more than theirs.
     await depositFor(merchant1, UPI_1, 2); // 20
@@ -940,16 +997,80 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
   it("9a. withdrawFiat places the SELL with the relay pubkey; saved profile unchanged", async function () {
     await depositFor(merchant1, UPI_1, 2);
     await increaseTime(SETTLEMENT + 3600);
+    const profile = await integrator.getMerchantInfo(merchant1.address);
+    const proxy = await shopProxy(merchant1);
 
     // The SELL carries the relay pubKey (not the payout); the UPI is delivered
-    // later via deliverFiatPayout. Placement should succeed and emit WithdrawalFiat.
-    await expect(integrator.connect(merchant1).withdrawFiat(USDC(10), 1, PK, "")).to.emit(
-      integrator,
-      "WithdrawalFiat"
+    // later via deliverFiatPayout. The last argument is not used: it must reach
+    // neither p2p.me nor the saved profile.
+    await expect(integrator.connect(merchant1).withdrawFiat(USDC(10), 1, PK, "other@upi"))
+      .to.emit(proxy, "Executed")
+      .withArgs(
+        mockDiamond.target,
+        p2pCall("placeB2BSellOrder", [proxy.target, USDC(10), INR, PK, 1, 0, 0])
+      );
+    // saved profile (payout, shop name, everything) is untouched by a withdrawal
+    expect(await integrator.getMerchantInfo(merchant1.address)).to.deep.equal(profile);
+  });
+
+  it("9-exact. p2p.me gets exactly the order that was asked for: user, amount, currency, key, circle", async function () {
+    // Every order here has its own key and its own circle, so a mix-up cannot hide.
+    const BRL = ethers.encodeBytes32String("BRL");
+    const [KEY_A, KEY_B, KEY_C, KEY_D] = ["a1", "b2", "c3", "d4"].map(
+      (byte) => "04" + byte.repeat(64)
     );
-    // saved profile (payout/shop) is untouched by a withdrawal
-    const [savedUpi] = await integrator.getMerchantInfo(merchant1.address);
-    expect(savedUpi).to.equal(UPI_1);
+    const relayer = (await ethers.getSigners())[4];
+    await integrator.setTrustedRelayer(relayer.address);
+    await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop", INR_CODE, SECTOR);
+    const proxy = await shopProxy(merchant1);
+
+    // A counter sale. The user is the shop itself, and the USDC goes to its proxy.
+    const saleId = await mockDiamond.nextOrderId();
+    await expect(
+      integrator
+        .connect(merchant1)
+        .userPlaceOrder(erc721Client.target, PRODUCT_ID, 4, BRL, 7, KEY_A)
+    )
+      .to.emit(proxy, "Executed")
+      .withArgs(
+        mockDiamond.target,
+        p2pCall("placeB2BOrder", [merchant1.address, USDC(40), BRL, proxy.target, KEY_A, 7, 0, 0])
+      );
+    await mockDiamond.simulateOrderComplete(saleId);
+    await increaseTime(SETTLEMENT + 3600);
+
+    // A payment by link. The user is the proxy, and the key is the customer's.
+    await integrator.connect(merchant1).createLink(1, 0, INR, 0, 0, "0x");
+    const linkId = linkIdOf(merchant1.address, 1);
+    await expect(
+      integrator
+        .connect(relayer)
+        .relayerPlaceOrder(linkId, erc721Client.target, PRODUCT_ID, 3, INR, 8, KEY_C)
+    )
+      .to.emit(proxy, "Executed")
+      .withArgs(
+        mockDiamond.target,
+        p2pCall("placeB2BOrder", [proxy.target, USDC(30), INR, proxy.target, KEY_C, 8, 0, 0])
+      );
+
+    // A payout in the shop's own currency. It is cancelled, so that the next one can start.
+    const payoutId = await mockDiamond.nextOrderId();
+    await expect(integrator.connect(merchant1).withdrawFiat(USDC(20), 9, KEY_B, ""))
+      .to.emit(proxy, "Executed")
+      .withArgs(
+        mockDiamond.target,
+        p2pCall("placeB2BSellOrder", [proxy.target, USDC(20), INR, KEY_B, 9, 0, 0])
+      );
+    await mockDiamond.cancelSellOrder(payoutId);
+    await integrator.reconcileWithdrawal(payoutId);
+
+    // A payout in another currency.
+    await expect(integrator.connect(merchant1).withdrawFiatIn(USDC(20), 6, BRL, KEY_D))
+      .to.emit(proxy, "Executed")
+      .withArgs(
+        mockDiamond.target,
+        p2pCall("placeB2BSellOrder", [proxy.target, USDC(20), BRL, KEY_D, 6, 0, 0])
+      );
   });
 
   it("9b. INR withdrawal settles through PLACED→PAID→COMPLETED WITH a fee (fee charged to merchant)", async function () {
@@ -995,10 +1116,10 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     await mockDiamond.acceptSellOrder(orderId, "lpPubkey");
 
     // AUDIT-MED: a stranger CANNOT deliver the payout (would let them front-run
-    // with an attacker payload + brick the channel). Only merchant/owner/relayer.
+    // with an attacker payload + brick the channel). Only the merchant may.
     await expect(
       integrator.connect(attacker).deliverFiatPayout(orderId, "evil")
-    ).to.be.revertedWithCustomError(integrator, "OnlyOwner");
+    ).to.be.revertedWithCustomError(integrator, "OnlyMerchant");
 
     // 3) deliver: tops up the FEE (charged to merchant's own balance) + allowance
     await expect(integrator.connect(merchant1).deliverFiatPayout(orderId, "encUpi"))
@@ -1011,9 +1132,24 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     // Diamond pulled principal+fee from the proxy → proxy drained
     expect(await mockUsdc.balanceOf(merchantProxy)).to.equal(0);
 
-    // 4) complete; finalizeWithdrawal flips the tracking slot
+    // 4) complete; finalizeWithdrawal closes the payout and gives nothing back
     await mockDiamond.completeSellOrder(orderId);
-    await integrator.finalizeWithdrawal(orderId);
+    await expect(integrator.finalizeWithdrawal(orderId))
+      .to.emit(integrator, "WithdrawalFinalized")
+      .withArgs(merchant1.address, orderId, 0);
+    const w = await integrator.withdrawals(orderId);
+    expect(w.settled).to.equal(true);
+    expect(w.slotFreed).to.equal(true);
+    const [pending, available] = await integrator.getMerchantBalance(merchant1.address);
+    expect(pending).to.equal(0);
+    expect(available).to.equal(USDC(9));
+    // Both shops' money is still there: 9 and the other shop's 20.
+    expect(await integrator.totalOwed()).to.equal(USDC(29));
+    expect(await mockUsdc.balanceOf(await integrator.getAddress())).to.equal(USDC(29));
+    // And the next payout can start.
+    await expect(integrator.connect(merchant1).withdrawFiat(USDC(9), 1, PK, ""))
+      .to.emit(integrator, "WithdrawalFiat")
+      .withArgs(merchant1.address, orderId + 1n, INR, USDC(9));
   });
 
   it("9c. deliverInrUpi reverts OfframpFeeNotReady until the Diamond computes the fee", async function () {
@@ -1042,14 +1178,14 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     ).to.be.revertedWithCustomError(integrator, "OfframpFeeNotReady");
   });
 
-  it("10. withdrawUSDC reverts before the 30-day settlement", async function () {
+  it("10. withdrawUSDC reverts while the sale is still held", async function () {
     await depositFor(merchant1, UPI_1, 2);
     await expect(
       integrator.connect(merchant1).withdrawUSDC(USDC(20))
     ).to.be.revertedWithCustomError(integrator, "InsufficientAvailableBalance");
   });
 
-  it("11. withdrawUSDC succeeds after 30 days (USDC to the merchant wallet)", async function () {
+  it("11. withdrawUSDC succeeds after the hold (USDC to the merchant wallet)", async function () {
     await depositFor(merchant1, UPI_1, 2);
     await increaseTime(SETTLEMENT + 3600);
 
@@ -1067,48 +1203,45 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
   });
 
   it("11a. NO ROUNDING/DRIFT: totalOwed == Σ buckets == custody, exactly, across deposit→withdraw→fee→recredit (odd amounts)", async function () {
-    // The accounting has NO division in any value path (only add/subtract/min), so
-    // there is no place a rounding residue can appear. This test PROVES it: at every
-    // step, totalOwed must equal the exact sum of every merchant's bucket amounts,
-    // AND the physical custody (the integrator's own USDC balance) must cover it to
-    // the wei. We use ODD amounts and an ODD fee so any rounding would show up as a
-    // 1-wei divergence.
+    // The accounting only adds, subtracts and takes a minimum. (V4 has one division,
+    // PayQR's own fee on a sale; it is 0 here and has its own tests.) So there is
+    // no place a rounding residue can appear. This test PROVES it: at every
+    // step, totalOwed, the sum of every merchant's bucket amounts and the physical
+    // custody (the integrator's own USDC balance) must all be exactly the amount the
+    // test works out itself. We use ODD amounts and an ODD fee so any rounding would
+    // show up as a difference of 1 unit.
     const custody = async () => await mockUsdc.balanceOf(await integrator.getAddress());
     const sumBuckets = async (m: string) => {
       const bs = await integrator.getMerchantBuckets(m);
       return bs.reduce((acc: bigint, b: any) => acc + b.amount, 0n);
     };
-    // invariant check: totalOwed == Σ(all merchants' buckets) AND custody >= totalOwed
-    const checkInvariant = async () => {
-      const owed = await integrator.totalOwed();
+    // invariant check: Σ(all merchants' buckets) == totalOwed == custody == `expected`
+    const checkInvariant = async (expected: bigint) => {
       const bucketSum =
         (await sumBuckets(merchant1.address)) + (await sumBuckets(merchant2.address));
-      expect(bucketSum, "totalOwed must equal the exact sum of all buckets (no drift)").to.equal(
-        owed
-      );
-      expect(await custody(), "custody must cover totalOwed to the wei").to.be.gte(owed);
+      expect(bucketSum, "the sum of all buckets").to.equal(expected);
+      expect(await integrator.totalOwed(), "totalOwed").to.equal(expected);
+      expect(await custody(), "custody").to.equal(expected);
     };
 
     // Two merchants deposit round 10-USDC multiples (the test client's unit price).
     await depositFor(merchant1, UPI_1, 3); // 30
     await depositFor(merchant2, UPI_2, 2); // 20 (funds the fee pool too)
-    await checkInvariant();
-    expect(await integrator.totalOwed()).to.equal(USDC(50));
+    await checkInvariant(USDC(50));
 
     await increaseTime(SETTLEMENT + 3600);
 
     // Merchant1 withdraws an ODD principal as USDC — subtraction only, no residue.
     await integrator.connect(merchant1).withdrawUSDC(USDC(7)); // 30 → 23
-    await checkInvariant();
+    await checkInvariant(USDC(43));
 
     // A fiat withdrawal with an ODD fee (1.234567 USDC) — the fee is debited from the
     // merchant's own buckets (subtract) and advanced from the pool; totalOwed drops by
     // exactly principal+fee, custody drops by the same. No rounding anywhere.
     const ODD_FEE = ethers.parseUnits("1.234567", 6);
+    const PRINCIPAL = ethers.parseUnits("3.5", 6);
     await mockDiamond.setSellFee(ODD_FEE);
-    const tx = await integrator
-      .connect(merchant1)
-      .withdrawFiat(ethers.parseUnits("3.5", 6), 1, PK, "");
+    const tx = await integrator.connect(merchant1).withdrawFiat(PRINCIPAL, 1, PK, "");
     const rcpt = await tx.wait();
     const orderId = rcpt.logs
       .map((l: any) => {
@@ -1119,26 +1252,29 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         }
       })
       .find((l: any) => l?.name === "WithdrawalFiat").args.orderId;
-    await checkInvariant(); // principal escrowed off buckets; still exact
+    await checkInvariant(USDC(43) - PRINCIPAL); // principal escrowed off buckets; still exact
 
     await mockDiamond.acceptSellOrder(orderId, "lp");
     await integrator.connect(merchant1).deliverFiatPayout(orderId, "enc"); // fee debited (odd)
-    await checkInvariant(); // totalOwed dropped by principal+odd-fee, still exact
+    await checkInvariant(USDC(43) - PRINCIPAL - ODD_FEE); // dropped by principal+odd-fee
 
     // Cancel → refund principal+fee to the proxy → reconcile re-credits EXACTLY the
     // physical refund (min(owedBack, proxyBal)); no over/under-credit, no residue.
     await mockDiamond.cancelSellOrder(orderId);
     await integrator.reconcileWithdrawal(orderId);
-    await checkInvariant();
+    await checkInvariant(USDC(43));
 
-    // Final: drain merchant2 entirely and confirm the invariant holds at zero.
+    // Final: drain both merchants entirely. Not one unit is left over or missing.
     await integrator.connect(merchant2).withdrawUSDC(USDC(20));
-    await checkInvariant();
+    await checkInvariant(USDC(23));
+    await increaseTime(SETTLEMENT + 60); // what came back is held again
+    await integrator.connect(merchant1).withdrawUSDC(USDC(23));
+    await checkInvariant(0n);
   });
 
   // ─── 12: Freeze ────────────────────────────────────────────────────
 
-  it("12. a frozen merchant cannot withdraw even after 30 days", async function () {
+  it("12. a frozen merchant cannot withdraw, not even after the hold", async function () {
     await depositFor(merchant1, UPI_1, 2);
     await increaseTime(SETTLEMENT + 3600);
 
@@ -1196,12 +1332,12 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     // Cross the full continuous 90 days from the LAST freeze.
     await increaseTime(200);
 
-    // Access control: only the super-admin (not a mere FINANCE admin) can escheat.
-    await integrator.connect(owner).setRole(merchant2.address, 4); // FINANCE
+    // Access control: only the super-admin can escheat; every job together is not enough.
+    await integrator.connect(owner).setRoles(merchant2.address, JOB.ALL);
     await expect(
       integrator.connect(merchant2).adminEscheat(merchant1.address, treasury.address)
     ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-    await integrator.connect(owner).setRole(merchant2.address, 0);
+    await integrator.connect(owner).setRoles(merchant2.address, 0);
 
     // Snapshot solvency before: totalOwed == custody balance; capture merchant1's full balance.
     const owedBefore = await integrator.totalOwed();
@@ -1284,10 +1420,15 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       .withArgs(order1, merchant1.address);
     expect((await integrator.getDailyTxInfo(merchant1.address))[0]).to.equal(1);
 
+    // The same cancel again, and an order that was never placed here: nothing happens.
     const diamond = await diamondSigner();
-    await integrator.connect(diamond).onOrderCancel(order1);
-    expect((await integrator.getDailyTxInfo(merchant1.address))[0]).to.equal(1);
-    await integrator.connect(diamond).onOrderCancel(999);
+    for (const orderId of [order1, 999n]) {
+      await expect(integrator.connect(diamond).onOrderCancel(orderId)).to.not.emit(
+        integrator,
+        "OrderCancelled"
+      );
+      expect((await integrator.getDailyTxInfo(merchant1.address))[0]).to.equal(1);
+    }
   });
 
   // ─── SECURITY / HARDENING TESTS ─────────────────────────────────────
@@ -1315,237 +1456,119 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       );
     });
 
-    it("freeze/unfreeze reject non-admin callers (need SUPPORT+)", async function () {
-      await expect(
-        integrator.connect(attacker).freezeMerchant(merchant1.address)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
-      await expect(
-        integrator.connect(attacker).unfreezeMerchant(merchant1.address)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
+    it("freeze needs the SUPPORT job, unfreeze the MANAGER job", async function () {
+      await expect(integrator.connect(attacker).freezeMerchant(merchant1.address))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.SUPPORT);
+      await expect(integrator.connect(attacker).unfreezeMerchant(merchant1.address))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.MANAGER);
     });
 
-    it("multi-admin: owner adds an admin who can freeze; non-admin cannot; owner-only mgmt", async function () {
+    it("jobs: the Safe gives one and takes it away; the holder can use it but not pass it on", async function () {
       await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop", INR_CODE, SECTOR);
-      // Initially merchant2 is not an admin → cannot freeze.
-      await expect(
-        integrator.connect(merchant2).freezeMerchant(merchant1.address)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
-      expect(await integrator.isAdmin(merchant2.address)).to.equal(false);
+      // Initially merchant2 has no job → cannot freeze.
+      await expect(integrator.connect(merchant2).freezeMerchant(merchant1.address))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.SUPPORT);
+      expect(await integrator.rolesOf(merchant2.address)).to.equal(0);
 
-      // Owner adds merchant2 as an admin.
-      await expect(integrator.connect(owner).setRole(merchant2.address, 4))
-        .to.emit(integrator, "AdminAdded")
-        .withArgs(merchant2.address);
-      expect(await integrator.isAdmin(merchant2.address)).to.equal(true);
+      // The Safe gives merchant2 the SUPPORT job.
+      await expect(integrator.connect(owner).setRoles(merchant2.address, JOB.SUPPORT))
+        .to.emit(integrator, "RolesSet")
+        .withArgs(merchant2.address, JOB.SUPPORT);
+      expect(await integrator.rolesOf(merchant2.address)).to.equal(JOB.SUPPORT);
 
-      // Now merchant2 (admin) CAN freeze/unfreeze.
+      // Now merchant2 CAN freeze.
       await expect(integrator.connect(merchant2).freezeMerchant(merchant1.address)).to.emit(
         integrator,
         "MerchantFrozen"
       );
-      await integrator.connect(merchant2).unfreezeMerchant(merchant1.address);
 
-      // But an admin CANNOT add/remove admins or transfer ownership (super-admin only).
+      // But they CANNOT give jobs or hand over root (super-admin only).
       await expect(
-        integrator.connect(merchant2).setRole(attacker.address, 4)
+        integrator.connect(merchant2).setRoles(attacker.address, JOB.SUPPORT)
       ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
       await expect(
-        integrator.connect(merchant2).addOwner(attacker.address)
+        integrator.connect(merchant2).transferSuperAdmin(attacker.address)
       ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
 
-      // Owner removes the admin → can no longer freeze.
-      await integrator.connect(owner).setRole(merchant2.address, 0);
-      expect(await integrator.isAdmin(merchant2.address)).to.equal(false);
-      await expect(
-        integrator.connect(merchant2).freezeMerchant(merchant1.address)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
+      // The Safe takes the job away → can no longer freeze.
+      await integrator.connect(owner).setRoles(merchant2.address, 0);
+      expect(await integrator.rolesOf(merchant2.address)).to.equal(0);
+      await expect(integrator.connect(merchant2).freezeMerchant(merchant1.address))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.SUPPORT);
     });
 
-    it("5-tier RBAC: VIEWER < SUPPORT < MANAGER < FINANCE, hierarchical, owner=FINANCE", async function () {
+    it("jobs are not levels: SUPPORT, MANAGER and FINANCE each open their own actions only; the Safe passes all", async function () {
       await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop", INR_CODE, SECTOR);
       const MXN = ethers.encodeBytes32String("MXN");
       const admin = merchant2;
+      const freeze = () => integrator.connect(admin).freezeMerchant(merchant1.address);
+      const unfreeze = () => integrator.connect(admin).unfreezeMerchant(merchant1.address);
+      const setLimit = () => integrator.connect(admin).setMerchantDailyLimit(merchant1.address, 10);
+      const abort = () => integrator.connect(admin).adminAbortWithdrawal(999999);
+      const settle = () => integrator.connect(admin).adminForceSettle(999999);
+      const refused = (call: () => Promise<any>, job: number) =>
+        expect(call()).to.be.revertedWithCustomError(integrator, "MissingRole").withArgs(job);
 
-      // ── VIEWER (1): read-only. No write action. ──
-      await expect(integrator.connect(owner).setRole(admin.address, 1))
-        .to.emit(integrator, "AdminRoleSet")
-        .withArgs(admin.address, 1);
-      expect(await integrator.isAdmin(admin.address)).to.equal(true);
-      expect(await integrator.isManager(admin.address)).to.equal(false);
-      expect(await integrator.isFinance(admin.address)).to.equal(false);
-      expect(await integrator.roleOf(admin.address)).to.equal(1);
-      // VIEWER cannot even freeze (needs SUPPORT).
-      await expect(
-        integrator.connect(admin).freezeMerchant(merchant1.address)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
-      await expect(
-        integrator.connect(admin).setPerTxCap(MXN, USDC(75))
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
+      // ── SUPPORT: freezes, and nothing else. ──
+      await integrator.connect(owner).setRoles(admin.address, JOB.SUPPORT);
+      await expect(freeze()).to.emit(integrator, "MerchantFrozen");
+      await refused(unfreeze, JOB.MANAGER);
+      await refused(setLimit, JOB.MANAGER);
+      await refused(abort, JOB.FINANCE);
 
-      // ── SUPPORT (2): + freeze/unfreeze, still no money/config. ──
-      await integrator.connect(owner).setRole(admin.address, 2);
-      expect(await integrator.roleOf(admin.address)).to.equal(2);
-      await expect(integrator.connect(admin).freezeMerchant(merchant1.address)).to.emit(
+      // ── MANAGER: unfreezes and sets one merchant's limit. It cannot freeze. ──
+      await integrator.connect(owner).setRoles(admin.address, JOB.MANAGER);
+      await expect(unfreeze()).to.emit(integrator, "MerchantUnfrozen");
+      await expect(setLimit()).to.emit(integrator, "MerchantDailyLimitSet");
+      await refused(freeze, JOB.SUPPORT);
+      await refused(abort, JOB.FINANCE);
+      await refused(settle, JOB.FINANCE);
+
+      // ── FINANCE: money recovery only. (An unknown id reverts too, but with a
+      //    DIFFERENT error than MissingRole, which proves the gate now passes.) ──
+      await integrator.connect(owner).setRoles(admin.address, JOB.FINANCE);
+      await expect(abort()).to.be.revertedWithCustomError(integrator, "UnknownWithdrawal");
+      await expect(settle()).to.be.revertedWithCustomError(integrator, "UnknownWithdrawal");
+      await refused(freeze, JOB.SUPPORT);
+      await refused(setLimit, JOB.MANAGER);
+
+      // ── Every job together still opens nothing that is the super-admin's. ──
+      await integrator.connect(owner).setRoles(admin.address, JOB.ALL);
+      for (const call of [
+        () => integrator.connect(admin).setPerTxCap(MXN, USDC(75)),
+        () => integrator.connect(admin).setDailyLimit(10),
+        () => integrator.connect(admin).setRoles(attacker.address, JOB.SUPPORT),
+      ]) {
+        await expect(call()).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
+      }
+
+      // ── The Safe holds no job and still passes every check. ──
+      expect(await integrator.rolesOf(owner.address)).to.equal(0);
+      await expect(integrator.connect(owner).freezeMerchant(merchant1.address)).to.emit(
         integrator,
         "MerchantFrozen"
       );
-      await integrator.connect(admin).unfreezeMerchant(merchant1.address);
+      await expect(integrator.connect(owner).unfreezeMerchant(merchant1.address)).to.emit(
+        integrator,
+        "MerchantUnfrozen"
+      );
       await expect(
-        integrator.connect(admin).setPerTxCap(MXN, USDC(75))
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
-      await expect(integrator.connect(admin).adminAbortWithdrawal(1)).to.be.revertedWithCustomError(
-        integrator,
-        "NotAuthorized"
-      );
-
-      // ── MANAGER (3): + caps/limit/relayer AND still freeze (hierarchical). ──
-      await integrator.connect(owner).setRole(admin.address, 3);
-      expect(await integrator.isManager(admin.address)).to.equal(true);
-      expect(await integrator.roleOf(admin.address)).to.equal(3);
-      await expect(integrator.connect(admin).setPerTxCap(MXN, USDC(75))).to.emit(
-        integrator,
-        "PerTxCapSet"
-      );
-      await integrator.connect(admin).setDailyLimit(10);
-      await integrator.connect(admin).freezeMerchant(merchant1.address); // still can (lower tier)
-      await integrator.connect(admin).unfreezeMerchant(merchant1.address);
-      // But NOT money-recovery (needs FINANCE).
-      await expect(integrator.connect(admin).adminAbortWithdrawal(1)).to.be.revertedWithCustomError(
-        integrator,
-        "NotAuthorized"
-      );
-      await expect(integrator.connect(admin).adminForceSettle(1)).to.be.revertedWithCustomError(
-        integrator,
-        "NotAuthorized"
-      );
-
-      // ── FINANCE (4): + money recovery. (abort reverts on unknown id, but with
-      //    a DIFFERENT error than NotAuthorized — proving the gate now passes.) ──
-      await integrator.connect(owner).setRole(admin.address, 4);
-      expect(await integrator.isFinance(admin.address)).to.equal(true);
-      expect(await integrator.roleOf(admin.address)).to.equal(4);
-      await expect(
-        integrator.connect(admin).adminAbortWithdrawal(999999)
+        integrator.connect(owner).adminAbortWithdrawal(999999)
       ).to.be.revertedWithCustomError(integrator, "UnknownWithdrawal");
-
-      // No tier can manage roles / ownership (super-admin only).
-      await expect(
-        integrator.connect(admin).setRole(attacker.address, 2)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      await expect(
-        integrator.connect(admin).addOwner(attacker.address)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-
-      // ── Revoke (0). ──
-      await integrator.connect(owner).setRole(admin.address, 0);
-      expect(await integrator.isAdmin(admin.address)).to.equal(false);
-      expect(await integrator.roleOf(admin.address)).to.equal(0);
-      await expect(
-        integrator.connect(admin).freezeMerchant(merchant1.address)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
-
-      // Owner reads as FINANCE (4, top tier) and satisfies every check.
-      expect(await integrator.roleOf(owner.address)).to.equal(4);
-      expect(await integrator.isManager(owner.address)).to.equal(true);
-      expect(await integrator.isFinance(owner.address)).to.equal(true);
-
-      // setRole(FINANCE) is the full admin tier (the addAdmin/removeAdmin
-      // shims were removed for size).
-      await integrator.connect(owner).setRole(attacker.address, 4);
-      expect(await integrator.roleOf(attacker.address)).to.equal(4);
-      await integrator.connect(owner).setRole(attacker.address, 0);
-      expect(await integrator.roleOf(attacker.address)).to.equal(0);
     });
 
-    it("owner-set changes go through addOwner / transferSuperAdmin only (legacy shims removed)", async function () {
-      // transferOwnership / addAdmin / removeAdmin were back-compat shims, removed
-      // for size. Their jobs: addOwner, setRole, and transferSuperAdmin for root.
-      expect((integrator as any).transferOwnership).to.equal(undefined);
-      expect((integrator as any).addAdmin).to.equal(undefined);
-      expect((integrator as any).removeAdmin).to.equal(undefined);
-      await integrator.connect(owner).addOwner(merchant2.address);
-      await expect(
-        integrator.connect(merchant2).addOwner(attacker.address)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      await expect(
-        integrator.connect(owner).addOwner(ethers.ZeroAddress)
-      ).to.be.revertedWithCustomError(integrator, "InvalidAddress");
-      await integrator.connect(owner).addOwner(merchant1.address);
-      expect(await integrator.isOwner(merchant1.address)).to.equal(true);
-      expect(await integrator.isOwner(owner.address)).to.equal(true); // super-admin retained
+    it("SUPER-ADMIN: no setRoles takes anything from it; handoff via transferSuperAdmin only", async function () {
       expect(await integrator.superAdmin()).to.equal(owner.address);
-      await expect(
-        integrator.connect(merchant1).setRole(attacker.address, 4)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-    });
-
-    it("MULTI-OWNER: only super-admin manages the owner set; owners get FINANCE but not governance", async function () {
-      // Deployer is the sole owner AND the super-admin initially.
-      expect(await integrator.isOwner(owner.address)).to.equal(true);
-      expect(await integrator.superAdmin()).to.equal(owner.address);
-      expect(await integrator.ownerCount()).to.equal(1);
-      // Super-admin adds a second owner → it gets full FINANCE-tier access...
-      await expect(integrator.connect(owner).addOwner(merchant2.address))
-        .to.emit(integrator, "OwnerAdded")
-        .withArgs(merchant2.address);
-      expect(await integrator.isOwner(merchant2.address)).to.equal(true);
-      expect(await integrator.roleOf(merchant2.address)).to.equal(4); // FINANCE (top)
-      // ...but a NON-super-admin owner canNOT manage roles or owners.
-      await expect(
-        integrator.connect(merchant2).setRole(merchant1.address, 2)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      await expect(
-        integrator.connect(merchant2).addOwner(attacker.address)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      await expect(
-        integrator.connect(merchant2).removeOwner(owner.address)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      await expect(
-        integrator.connect(merchant2).setRole(attacker.address, 4)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      await expect(
-        integrator.connect(merchant2).setRole(attacker.address, 0)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      // ...BUT a non-super-admin owner DOES keep every FINANCE-tier OPERATIONAL
-      // power (the re-gating lifted only GOVERNANCE to the super-admin — it must
-      // NOT have stripped owners of their day-to-day admin actions). Prove it:
-      await expect(integrator.connect(merchant2).freezeMerchant(merchant1.address))
-        .to.emit(integrator, "MerchantFrozen")
-        .withArgs(merchant1.address);
-      await expect(integrator.connect(merchant2).unfreezeMerchant(merchant1.address))
-        .to.emit(integrator, "MerchantUnfrozen")
-        .withArgs(merchant1.address);
-      await expect(integrator.connect(merchant2).setDailyLimit(20))
-        .to.emit(integrator, "DailyLimitSet")
-        .withArgs(20);
-      // ...and canNOT manage the owner set (governance: super-admin only).
-      await expect(
-        integrator.connect(merchant2).addOwner(attacker.address)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      // A non-owner likewise cannot.
-      await expect(
-        integrator.connect(merchant1).addOwner(merchant1.address)
-      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      // Super-admin adds a third owner then removes down.
-      await integrator.connect(owner).addOwner(attacker.address);
-      expect(await integrator.ownerCount()).to.equal(3);
-      await integrator.connect(owner).removeOwner(attacker.address);
-      await integrator.connect(owner).removeOwner(merchant2.address);
-      expect(await integrator.ownerCount()).to.equal(1);
-      // The super-admin can never be removed as an owner (even by itself).
-      await expect(
-        integrator.connect(owner).removeOwner(owner.address)
-      ).to.be.revertedWithCustomError(integrator, "CannotRemoveSuperAdmin");
-    });
-
-    it("SUPER-ADMIN: unremovable + undemotable; handoff via transferSuperAdmin only", async function () {
-      // The super-admin is the deployer and is also an owner.
-      expect(await integrator.superAdmin()).to.equal(owner.address);
-      expect(await integrator.isOwner(owner.address)).to.equal(true);
-      // Cannot demote the super-admin via setRole.
-      await expect(
-        integrator.connect(owner).setRole(owner.address, 0)
-      ).to.be.revertedWithCustomError(integrator, "CannotRemoveSuperAdmin");
+      // Its power is not a job, so taking all its jobs away changes nothing.
+      await integrator.connect(owner).setRoles(owner.address, 0);
+      await expect(integrator.connect(owner).freezeMerchant(merchant1.address)).to.emit(
+        integrator,
+        "MerchantFrozen"
+      );
       // Only the super-admin can PROPOSE a handoff; others cannot.
       await expect(
         integrator.connect(attacker).transferSuperAdmin(attacker.address)
@@ -1554,67 +1577,52 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         integrator.connect(owner).transferSuperAdmin(owner.address)
       ).to.be.revertedWithCustomError(integrator, "InvalidAddress"); // no-op handoff
       // AUDIT FIX B — TWO-STEP handoff. Proposing does NOT move root yet.
-      await expect(integrator.connect(owner).transferSuperAdmin(merchant2.address))
+      const next = await otherSafe();
+      await expect(integrator.connect(owner).transferSuperAdmin(next.address))
         .to.emit(integrator, "SuperAdminTransferStarted")
-        .withArgs(owner.address, merchant2.address);
+        .withArgs(owner.address, next.address);
       expect(await integrator.superAdmin()).to.equal(owner.address); // unchanged until accept
-      expect(await integrator.pendingSuperAdmin()).to.equal(merchant2.address);
+      expect(await integrator.pendingSuperAdmin()).to.equal(next.address);
       // A non-pending address cannot accept.
       await expect(integrator.connect(attacker).acceptSuperAdmin()).to.be.revertedWithCustomError(
         integrator,
         "OnlySuperAdmin"
       );
-      // The pending address accepts → it becomes super-admin AND an owner; the
-      // previous super-admin stays an owner (not auto-evicted); pending clears.
-      await expect(integrator.connect(merchant2).acceptSuperAdmin())
+      // The pending address accepts → it becomes super-admin; pending clears.
+      await expect(integrator.connect(next).acceptSuperAdmin())
         .to.emit(integrator, "SuperAdminTransferred")
-        .withArgs(owner.address, merchant2.address);
-      expect(await integrator.superAdmin()).to.equal(merchant2.address);
+        .withArgs(owner.address, next.address);
+      expect(await integrator.superAdmin()).to.equal(next.address);
       expect(await integrator.pendingSuperAdmin()).to.equal(ethers.ZeroAddress);
-      expect(await integrator.isOwner(merchant2.address)).to.equal(true);
-      expect(await integrator.isOwner(owner.address)).to.equal(true); // previous retained as owner
-      // The OLD super-admin can no longer manage roles/owners.
+      // The OLD super-admin holds no job, so it can now neither give one nor do one.
       await expect(
-        integrator.connect(owner).setRole(merchant1.address, 2)
+        integrator.connect(owner).setRoles(merchant1.address, JOB.SUPPORT)
       ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
-      // The NEW super-admin can, and can now remove the old one as a plain owner.
-      await integrator.connect(merchant2).setRole(merchant1.address, 2);
-      expect(await integrator.roleOf(merchant1.address)).to.equal(2);
-      await integrator.connect(merchant2).removeOwner(owner.address);
-      expect(await integrator.isOwner(owner.address)).to.equal(false);
+      await expect(integrator.connect(owner).unfreezeMerchant(merchant1.address))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.MANAGER);
+      // The NEW super-admin can.
+      await integrator.connect(next).setRoles(merchant1.address, JOB.SUPPORT);
+      expect(await integrator.rolesOf(merchant1.address)).to.equal(JOB.SUPPORT);
     });
 
-    it("constructor rejects zero diamond/usdc; seeds extra owners", async function () {
+    it("constructor rejects zero diamond/usdc, and a super-admin that is not a contract", async function () {
       const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-        libraries: await deployMerchantTerminalLibs(),
+        libraries: await deployLibs(),
       });
-      await expect(
-        Integrator.deploy(ethers.ZeroAddress, await mockUsdc.getAddress(), [])
-      ).to.be.revertedWithCustomError(integrator, "InvalidAddress");
-      await expect(
-        Integrator.deploy(await mockDiamond.getAddress(), ethers.ZeroAddress, [])
-      ).to.be.revertedWithCustomError(integrator, "InvalidAddress");
-      // Seed extra owners at construction.
-      const ig2 = await Integrator.deploy(
-        await mockDiamond.getAddress(),
-        await mockUsdc.getAddress(),
-        [merchant1.address, merchant2.address]
-      );
-      expect(await ig2.isOwner(owner.address)).to.equal(true); // deployer
-      expect(await ig2.isOwner(merchant1.address)).to.equal(true);
-      expect(await ig2.isOwner(merchant2.address)).to.equal(true);
-      expect(await ig2.ownerCount()).to.equal(3);
-    });
-
-    it("adding an existing owner (incl. yourself) is rejected, and the set is unchanged", async function () {
-      await integrator.connect(owner).addOwner(merchant2.address);
-      expect(await integrator.ownerCount()).to.equal(2);
-      await expect(integrator.connect(owner).addOwner(owner.address)).to.be.revertedWithCustomError(
-        integrator,
-        "AlreadyRegistered"
-      );
-      expect(await integrator.isOwner(owner.address)).to.equal(true);
-      expect(await integrator.ownerCount()).to.equal(2);
+      const diamond = await mockDiamond.getAddress();
+      const usdc = await mockUsdc.getAddress();
+      for (const [d, u, safe] of [
+        [ethers.ZeroAddress, usdc, owner.address],
+        [diamond, ethers.ZeroAddress, owner.address],
+        [diamond, usdc, ethers.ZeroAddress],
+        [diamond, usdc, merchant1.address], // a plain wallet
+      ]) {
+        await expect(Integrator.deploy(d, u, safe, [])).to.be.revertedWithCustomError(
+          integrator,
+          "InvalidAddress"
+        );
+      }
     });
   });
 
@@ -1658,15 +1666,13 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       expect(await integrator.totalOwed()).to.equal(USDC(50));
       expect(await mockUsdc.balanceOf(await integrator.getAddress())).to.equal(USDC(50));
 
-      // Deploy a brand-new integrator (the "upgrade"). It is EMPTY — no funds and
-      // no records copied over. Nothing is migrated; nothing needs to be.
-      const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-        libraries: await deployMerchantTerminalLibs(),
-      });
-      const next = await Integrator.deploy(
+      // Deploy a brand-new integrator (the "upgrade") that knows the old one. It is
+      // EMPTY: no funds and no records copied over. Nothing is migrated; nothing
+      // needs to be.
+      const { integrator: next } = await deployTerminal(
         await mockDiamond.getAddress(),
         await mockUsdc.getAddress(),
-        []
+        [await integrator.getAddress()]
       );
       expect(await next.totalOwed()).to.equal(0);
       expect(await mockUsdc.balanceOf(await next.getAddress())).to.equal(0);
@@ -1704,27 +1710,22 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       expect(await mockUsdc.balanceOf(await integrator.getAddress())).to.equal(0);
     });
 
-    it("NO custody-migration primitives exist (setVault / flushToVault / migrateState were removed)", async function () {
-      // These functions are intentionally gone — with internal custody there is no
-      // external vault to point at and no cross-contract fund migration to get wrong.
-      expect((integrator as any).setVault).to.equal(undefined);
-      expect((integrator as any).flushToVault).to.equal(undefined);
-      expect((integrator as any).migrateState).to.equal(undefined);
-      expect((integrator as any).vault).to.equal(undefined);
-    });
+    // There is no function that moves all shops' money to a new contract. The test for
+    // that is in MerchantTerminalControl.ts (section 2): it knows every function by name,
+    // and fails if there is one more.
 
-    it("constructor seeds superAdmin = deployer and emits SuperAdminTransferred(0, deployer)", async function () {
-      const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-        libraries: await deployMerchantTerminalLibs(),
-      });
-      const fresh = await Integrator.deploy(
+    it("constructor seeds superAdmin = the Safe, emits SuperAdminTransferred(0, Safe), gives the deployer nothing", async function () {
+      const { integrator: fresh, safe } = await deployTerminal(
         await mockDiamond.getAddress(),
-        await mockUsdc.getAddress(),
-        []
+        await mockUsdc.getAddress()
       );
-      // superAdmin is the deployer (the connected signer), who is also an owner.
-      expect(await fresh.superAdmin()).to.equal(owner.address);
-      expect(await fresh.isOwner(owner.address)).to.equal(true);
+      expect(await fresh.superAdmin()).to.equal(safe.address);
+      // The deployer (signer 0) paid for it and has no power on it.
+      const [deployer] = await ethers.getSigners();
+      expect(await fresh.rolesOf(deployer.address)).to.equal(0);
+      await expect(
+        fresh.connect(deployer).setRoles(deployer.address, JOB.ALL)
+      ).to.be.revertedWithCustomError(fresh, "OnlySuperAdmin");
       // The construction tx logs the initial handoff from address(0).
       const ev = fresh.interface.getEvent("SuperAdminTransferred");
       const logs = await ethers.provider.getLogs({
@@ -1735,21 +1736,10 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       });
       const parsed = logs.map((l) => fresh.interface.parseLog(l)!);
       const seed = parsed.find((p) => p.args.previous === ethers.ZeroAddress);
-      expect(seed, "constructor should emit SuperAdminTransferred(0, deployer)").to.not.equal(
+      expect(seed, "constructor should emit SuperAdminTransferred(0, Safe)").to.not.equal(
         undefined
       );
-      expect(seed!.args.next).to.equal(owner.address);
-    });
-
-    it("super-admin cannot be re-roled to ANY tier (not just demoted to NONE)", async function () {
-      // The role-0 (demote) case is covered elsewhere; also block promoting/setting
-      // any non-zero tier on the super-admin (its access never comes from adminRole).
-      await expect(
-        integrator.connect(owner).setRole(owner.address, 4)
-      ).to.be.revertedWithCustomError(integrator, "CannotRemoveSuperAdmin");
-      await expect(
-        integrator.connect(owner).setRole(owner.address, 2)
-      ).to.be.revertedWithCustomError(integrator, "CannotRemoveSuperAdmin");
+      expect(seed!.args.next).to.equal(safe.address);
     });
   });
 
@@ -1793,7 +1783,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       expect(await integrator.totalOwed()).to.equal(0); // merchant NOT yet credited
       expect(await integrator.orderCompleted(orderId)).to.equal(false); // never processed
 
-      // Recover. Anyone in {merchant, owner, relayer} can call — use the merchant.
+      // Recover. Anybody can call it; use the merchant.
       await expect(integrator.connect(merchant1).sweepStrandedBuy(orderId))
         .to.emit(integrator, "StrandedBuyRecovered")
         .withArgs(orderId, merchant1.address, USDC(20));
@@ -1849,17 +1839,41 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       ).to.be.revertedWithCustomError(integrator, "WithdrawalNotCancellable");
     });
 
-    it("Finding 1: only merchant / owner / relayer may sweep (a stranger cannot)", async function () {
+    it("Finding 1: anybody may repair a whole sale, and it ends like any other sale", async function () {
       const orderId = await placeBuyOnly(merchant1, UPI_1, 2);
       await mockDiamond.simulateOrderCompleteNoCallback(orderId);
+      const tx = await integrator.connect(attacker).sweepStrandedBuy(orderId);
+      const unlock = unlockTime((await tx.getBlock())!.timestamp, SETTLEMENT);
+      await expect(tx)
+        .to.emit(integrator, "StrandedBuyRecovered")
+        .withArgs(orderId, merchant1.address, USDC(20));
+      await expect(tx)
+        .to.emit(integrator, "OrderCompleted")
+        .withArgs(orderId, merchant1.address, USDC(20), unlock);
+      // All of it is the merchant's; the caller gets nothing.
+      expect((await integrator.getMerchantBalance(merchant1.address)).pending).to.equal(USDC(20));
+      expect(await integrator.totalOwed()).to.equal(USDC(20));
+      expect(await mockUsdc.balanceOf(attacker.address)).to.equal(0);
+    });
+
+    it("Finding 1: with less than the sale on the proxy, only the merchant or the Safe closes it", async function () {
+      const orderId = await placeBuyOnly(merchant1, UPI_1, 2);
+      await mockDiamond.simulateOrderCompleteNoCallback(orderId);
+      await mockUsdc.burn(await integrator.proxyAddress(merchant1.address), 1n); // 1 unit short
+      await integrator.setRoles(attacker.address, JOB.ALL);
       await expect(
         integrator.connect(attacker).sweepStrandedBuy(orderId)
-      ).to.be.revertedWithCustomError(integrator, "OnlyOwner");
-      // Owner can.
-      await expect(integrator.connect(owner).sweepStrandedBuy(orderId)).to.emit(
-        integrator,
-        "StrandedBuyRecovered"
-      );
+      ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
+
+      for (const by of [merchant1, owner]) {
+        const before = await ethers.provider.send("evm_snapshot", []);
+        await expect(integrator.connect(by).sweepStrandedBuy(orderId))
+          .to.emit(integrator, "StrandedBuyRecovered")
+          .withArgs(orderId, merchant1.address, USDC(20) - 1n);
+        expect(await integrator.totalOwed()).to.equal(USDC(20) - 1n);
+        expect(await integrator.orderCompleted(orderId)).to.equal(true);
+        await ethers.provider.send("evm_revert", [before]);
+      }
     });
 
     it("Finding 1: pre-seeding the proxy cannot inflate the credit beyond the order amount (structural cap)", async function () {
@@ -2165,10 +2179,10 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         .find((l: any) => l?.name === "WithdrawalFiat").args.orderId;
     };
 
-    it("super-admin-only set (H-1); the relayer is NOT a payout keeper", async function () {
+    it("super-admin-only set (H-1); neither the relayer nor the Safe is a payout keeper", async function () {
       // Audit 2026-09 H-1: a MANAGER could point the relayer at its own key and
       // bypass LinkRouter. Only the super-admin may set it now.
-      await integrator.setRole(attacker.address, 3); // MANAGER
+      await integrator.setRoles(attacker.address, JOB.ALL);
       await expect(
         integrator.connect(attacker).setTrustedRelayer(attacker.address)
       ).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
@@ -2185,13 +2199,15 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       );
       await mockDiamond.acceptSellOrder(wId, "lp");
 
-      // …cannot be delivered by the relayer: whoever delivers chooses the
-      // payload that tells the LP where the fiat goes.
-      await expect(
-        integrator.connect(merchant2).deliverFiatPayout(wId, "encUpi")
-      ).to.be.revertedWithCustomError(integrator, "OnlyOwner");
+      // …cannot be delivered by the relayer, nor by the Safe: whoever delivers
+      // chooses the payload that tells the LP where the fiat goes.
+      for (const who of [merchant2, owner]) {
+        await expect(
+          integrator.connect(who).deliverFiatPayout(wId, "encUpi")
+        ).to.be.revertedWithCustomError(integrator, "OnlyMerchant");
+      }
 
-      // The merchant themself is of course still allowed, and so is an owner.
+      // The merchant themself is of course still allowed.
       await expect(integrator.connect(merchant1).deliverFiatPayout(wId, "encUpi")).to.emit(
         integrator,
         "WithdrawalUpiDelivered"
@@ -2236,21 +2252,21 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       expect(available).to.equal(0);
     });
 
-    it("oldest-first deduction across multiple unlocked buckets", async function () {
+    it("one withdrawal is taken across several unlocked buckets", async function () {
       await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", INR_CODE, SECTOR);
       for (let i = 0; i < 3; i++) {
         const o = await placeOrder(merchant1, 1); // 10 each
         await mockDiamond.simulateOrderComplete(o);
+        await increaseTime(60); // past the hold's step (10 s): the next sale gets its own bucket
       }
+      expect((await integrator.getMerchantBuckets(merchant1.address)).length).to.equal(3);
       await increaseTime(SETTLEMENT + 100);
-      // 30 unlocked across 3 buckets; withdraw 15 -> first bucket gone, second half
+      // 30 unlocked across 3 buckets: they become one, and it pays the 15.
       await integrator.connect(merchant1).withdrawUSDC(USDC(15));
       const [, available] = await integrator.getMerchantBalance(merchant1.address);
       expect(available).to.equal(USDC(15));
       const buckets = await integrator.getMerchantBuckets(merchant1.address);
-      // first bucket fully spent (0 or compacted away), remainder = 15
-      const liveTotal = buckets.reduce((s: bigint, b: any) => s + b.amount, 0n);
-      expect(liveTotal).to.equal(USDC(15));
+      expect(buckets.map((b: any) => b.amount)).to.deep.equal([USDC(15)]);
     });
   });
 
@@ -2428,63 +2444,60 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
   });
 
   describe("bucket bound (no unbounded-array DoS)", function () {
-    it("spent buckets are compacted so the array stays bounded", async function () {
+    const bucketsOf = async (): Promise<bigint[][]> =>
+      (await integrator.getMerchantBuckets(merchant1.address)).map((b: any) => [
+        b.amount,
+        b.unlockTimestamp,
+      ]);
+
+    it("a withdrawal cleans up the list, so it stays short however long the shop sells", async function () {
       await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", INR_CODE, SECTOR);
-      // 5 deposits, unlock, withdraw all -> then deposit again; array must not
-      // grow without bound (compaction removes spent buckets at the head)
-      for (let i = 0; i < 4; i++) {
-        const o = await placeOrder(merchant1, 1);
-        await mockDiamond.simulateOrderComplete(o);
+      for (let round = 0; round < 3; round++) {
+        for (let i = 0; i < 4; i++) {
+          await mockDiamond.simulateOrderComplete(await placeOrder(merchant1, 1));
+          await increaseTime(60); // past the hold's step (10 s): the next sale gets its own bucket
+        }
+        // The four sales, and from the second round on the bucket that was emptied.
+        expect((await bucketsOf()).length).to.equal(round === 0 ? 4 : 5);
+        // advance at least a full day so funds unlock AND the daily-tx window
+        // resets (the hold is shorter than a day)
+        await increaseTime(Math.max(SETTLEMENT, DAY) + 100);
+        await integrator.connect(merchant1).withdrawUSDC(USDC(40)); // everything
+        expect((await bucketsOf()).map(([amount]) => amount)).to.deep.equal([0n]);
       }
-      // advance at least a full day so funds unlock AND the daily-tx window
-      // resets (settlement can be shorter than a day in the withdraw-test build)
-      await increaseTime(Math.max(SETTLEMENT, DAY) + 100);
-      await integrator.connect(merchant1).withdrawUSDC(USDC(40)); // empties all 4
-      // next deposit triggers compaction -> array length should drop back to 1
-      const o = await placeOrder(merchant1, 1);
-      await mockDiamond.simulateOrderComplete(o);
-      const buckets = await integrator.getMerchantBuckets(merchant1.address);
-      expect(buckets.length).to.equal(1);
-      expect(buckets[0].amount).to.equal(USDC(10));
     });
 
-    it("compaction reclaims a spent bucket sitting BEHIND a still-locked bucket", async function () {
+    it("the next withdrawal also drops an empty bucket that sits BEFORE others", async function () {
       await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", INR_CODE, SECTOR);
-      // bucket A (will unlock), then bucket B (stays locked, sits in front of A
-      // chronologically? no — A is older). Build: old unlocked A + newer locked B,
-      // spend A fully, then deposit C. Interior zero (A) must be reclaimed even
-      // though it is followed by locked B.
-      let o = await placeOrder(merchant1, 1); // A = 10
-      await mockDiamond.simulateOrderComplete(o);
-      await increaseTime(SETTLEMENT + 100); // A now unlocked
-      o = await placeOrder(merchant1, 2); // B = 20, locked (fresh 30-day)
-      await mockDiamond.simulateOrderComplete(o);
+      await mockDiamond.simulateOrderComplete(await placeOrder(merchant1, 1)); // A = 10
+      await increaseTime(SETTLEMENT + 100); // A is free now
+      await mockDiamond.simulateOrderComplete(await placeOrder(merchant1, 2)); // B = 20, locked
+      const [, b] = await bucketsOf();
 
-      // spend A fully (10 unlocked available) -> A becomes a zero bucket at index 0,
-      // B (locked) at index 1
-      await integrator.connect(merchant1).withdrawUSDC(USDC(10));
+      await integrator.connect(merchant1).withdrawUSDC(USDC(10)); // A is empty, at index 0
+      await increaseTime(60); // past the hold's step (10 s), or C could share B's bucket
+      await mockDiamond.simulateOrderComplete(await placeOrder(merchant1, 1)); // C = 10
+      const list = await bucketsOf();
+      expect(list.map(([amount]) => amount)).to.deep.equal([0n, USDC(20), USDC(10)]);
+      expect(list[1]).to.deep.equal(b); // B did not move
+      const c = list[2];
 
-      // deposit C -> _creditBucket compacts; A's zero must be removed
-      o = await placeOrder(merchant1, 1); // C = 10
-      await mockDiamond.simulateOrderComplete(o);
-
-      const buckets = await integrator.getMerchantBuckets(merchant1.address);
-      // should be exactly [B=20 locked, C=10 locked] — A reclaimed, no zeros
-      expect(buckets.length).to.equal(2);
-      for (const b of buckets) expect(b.amount).to.not.equal(0n);
-      const total = buckets.reduce((s: bigint, b: any) => s + b.amount, 0n);
-      expect(total).to.equal(USDC(30));
+      // B becomes free, C is still locked. Now B pays, and only what is left stays.
+      await increaseTime(Number(b[1]) + 1 - (await ethers.provider.getBlock("latest"))!.timestamp);
+      await integrator.connect(merchant1).withdrawUSDC(USDC(5));
+      expect(await bucketsOf()).to.have.deep.members([[USDC(15), b[1]], c]);
     });
   });
 
   describe("reentrancy", function () {
-    it("withdrawUSDC has a nonReentrant guard (storage flag resets)", async function () {
-      // two sequential withdrawals in separate txs both succeed (guard resets)
+    it("the lock opens again after a withdrawal: a second one in the next transaction works", async function () {
+      // A call back in DURING a withdrawal is tested in MerchantTerminalMoney.ts.
       await depositFor(merchant1, UPI_1, 4); // 40
       await increaseTime(SETTLEMENT + 100);
       await integrator.connect(merchant1).withdrawUSDC(USDC(20));
       await integrator.connect(merchant1).withdrawUSDC(USDC(20));
       expect((await integrator.getMerchantBalance(merchant1.address))[1]).to.equal(0);
+      expect(await mockUsdc.balanceOf(merchant1.address)).to.equal(USDC(40));
     });
   });
 
@@ -2560,14 +2573,14 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         integrator.connect(merchant1).withdrawFiat(USDC(20), 1, PK, "")
       );
       await mockDiamond.acceptSellOrder(orderId, "lp");
-      // owner freezes BETWEEN placement and delivery
+      // the Safe freezes BETWEEN placement and delivery
       await integrator.freezeMerchant(merchant1.address);
       await expect(
         integrator.connect(merchant1).deliverFiatPayout(orderId, "enc")
       ).to.be.revertedWithCustomError(integrator, "MerchantIsFrozen");
     });
 
-    it("HIGH-2: owner can adminAbortWithdrawal to claw a frozen in-flight withdrawal back", async function () {
+    it("HIGH-2: the Safe can adminAbortWithdrawal to claw a frozen in-flight withdrawal back", async function () {
       await depositFor(merchant1, UPI_1, 2); // 20
       await increaseTime(SETTLEMENT + 3600);
       const orderId = await grabFiat(
@@ -2585,7 +2598,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       expect(pending).to.equal(USDC(20));
     });
 
-    it("HIGH-2: adminAbortWithdrawal only works on a FROZEN merchant and only for the owner", async function () {
+    it("HIGH-2: adminAbortWithdrawal only works on a FROZEN merchant and only with the FINANCE job", async function () {
       await depositFor(merchant1, UPI_1, 2);
       await increaseTime(SETTLEMENT + 3600);
       const orderId = await grabFiat(
@@ -2597,10 +2610,11 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         "MerchantNotFrozen"
       );
       await integrator.freezeMerchant(merchant1.address);
-      // non-manager → reverts (money-recovery action is MANAGER-tier)
-      await expect(
-        integrator.connect(attacker).adminAbortWithdrawal(orderId)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
+      // every job but FINANCE → reverts (money recovery is FINANCE's)
+      await integrator.setRoles(attacker.address, JOB.ALL ^ JOB.FINANCE);
+      await expect(integrator.connect(attacker).adminAbortWithdrawal(orderId))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.FINANCE);
     });
 
     it("MED-1: a second concurrent fiat withdrawal is rejected until the first settles", async function () {
@@ -2722,7 +2736,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         "WithdrawalNotCancellable"
       ); // not COMPLETED
 
-      // owner force-settles: sweeps the 21 refund, re-credits principal+fee (20+1)
+      // the Safe force-settles: sweeps the 21 refund, re-credits principal+fee (20+1)
       // re-locked, frees the slot.
       await expect(integrator.adminForceSettle(orderId)).to.emit(
         integrator,
@@ -2744,7 +2758,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       );
     });
 
-    it("FINAL: adminForceSettle is owner-only and refuses a non-CANCELLED order", async function () {
+    it("FINAL: adminForceSettle needs the FINANCE job and refuses a non-CANCELLED order", async function () {
       await depositFor(merchant1, UPI_1, 2);
       await increaseTime(SETTLEMENT + 3600);
       const orderId = await grabFiat(
@@ -2755,11 +2769,12 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         integrator,
         "WithdrawalNotCancellable"
       );
-      // non-manager → reverts (money-recovery action is MANAGER-tier)
+      // every job but FINANCE → reverts (money recovery is FINANCE's)
       await mockDiamond.cancelSellOrder(orderId);
-      await expect(
-        integrator.connect(attacker).adminForceSettle(orderId)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
+      await integrator.setRoles(attacker.address, JOB.ALL ^ JOB.FINANCE);
+      await expect(integrator.connect(attacker).adminForceSettle(orderId))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.FINANCE);
     });
 
     it("FIX #9: a PAID-but-never-terminalised SELL wedges the slot; adminForceUnwedge frees it (frozen-gated, double-spend-safe)", async function () {
@@ -2799,11 +2814,11 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       );
       // and non-FINANCE cannot call it
       await integrator.freezeMerchant(merchant1.address);
-      await expect(
-        integrator.connect(attacker).adminForceUnwedge(orderId)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized");
+      await expect(integrator.connect(attacker).adminForceUnwedge(orderId))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.FINANCE);
 
-      // Owner (FINANCE) unwedges: the slot is freed. Proxy was drained by the
+      // The Safe unwedges: the slot is freed. Proxy was drained by the
       // Diamond (fiat likely delivered) → proxyBal ≈ 0 → recredit ≈ 0 (structural
       // double-spend guard: the merchant does NOT reclaim USDC they may have
       // already converted to fiat).
@@ -2839,9 +2854,9 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         "MerchantNotFrozen"
       ); // frozen-gated (not frozen now)
       await integrator.freezeMerchant(merchant1.address);
-      await expect(
-        integrator.connect(attacker).adminForceAbandonWedge(orderId)
-      ).to.be.revertedWithCustomError(integrator, "NotAuthorized"); // FINANCE-gated
+      await expect(integrator.connect(attacker).adminForceAbandonWedge(orderId))
+        .to.be.revertedWithCustomError(integrator, "MissingRole")
+        .withArgs(JOB.FINANCE);
       await expect(integrator.adminForceAbandonWedge(orderId))
         .to.emit(integrator, "WithdrawalReconciled")
         .withArgs(merchant1.address, orderId, 0);
@@ -2855,11 +2870,11 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         integrator,
         "WithdrawalFiat"
       );
-      // and abandon cannot be replayed (order already settled)
+      // and the old order cannot take the new one's 5 USDC, which lie on the same proxy
       await integrator.freezeMerchant(merchant1.address);
       await expect(integrator.adminForceAbandonWedge(orderId)).to.be.revertedWithCustomError(
         integrator,
-        "WithdrawalAlreadySettled"
+        "WithdrawalInFlight"
       );
     });
 
@@ -2928,7 +2943,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       await placeOrder(merchant1, 1);
       await mockDiamond.simulateOrderComplete(o1); // o1 terminal → cancel bookkeeping cleared
       // A stray/duplicate cancel for the COMPLETED order must be a no-op — it must
-      // NOT wrongly release a daily-count slot (orderToMerchant[o1] was cleared).
+      // NOT wrongly release a daily-count slot (orderPlacementDay[o1] was cleared).
       const before = (await integrator.getDailyTxInfo(merchant1.address))[0];
       const ds = await diamondSigner();
       await integrator.connect(ds).onOrderCancel(o1); // stray cancel after completion
@@ -2938,12 +2953,12 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
 
     it("MED-4: a stale cross-day cancellation does not decrement the new day's tx count", async function () {
       await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop", INR_CODE, SECTOR);
-      // Day N: place 4 (hit the daily limit). Keep the first order id.
+      // Day N: place 4 (the daily limit is 5). Keep the first order id.
       const firstOrder = await placeOrder(merchant1, 1);
       for (let i = 0; i < 3; i++) await placeOrder(merchant1, 1);
       expect((await integrator.getDailyTxInfo(merchant1.address))[0]).to.equal(4n);
 
-      // Roll to day N+1 and place 4 more (counter resets, hits limit again).
+      // Roll to day N+1 and place 4 more (counter resets).
       await increaseTime(DAY);
       for (let i = 0; i < 4; i++) await placeOrder(merchant1, 1);
       expect((await integrator.getDailyTxInfo(merchant1.address))[0]).to.equal(4n);
@@ -2966,10 +2981,10 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
 
     it("MED-5: deposits sharing an unlock window coalesce, so the bucket count stays bounded", async function () {
       // Two deposits credited at the SAME unlock timestamp fold into ONE bucket.
-      // _creditBucket folds only on an EXACT timestamp match, so both credits
-      // must land in the SAME block — auto-mined blocks get different timestamps
-      // and never coalesce (which made the old version of this test vacuous:
-      // it only summed amounts and passed with or without coalescing).
+      // V4 rounds that time up to a step (10 s here), so sales close together
+      // usually share it, but two blocks can fall on either side of a step. Both
+      // credits land in the SAME block here, so this never depends on the clock.
+      // (The test checks the number of buckets too, not only the sum of the amounts.)
       await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop", INR_CODE, SECTOR);
       const o1 = await placeOrder(merchant1, 1); // 10
       const o2 = await placeOrder(merchant1, 1); // 10
@@ -3024,34 +3039,40 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
 
     it("FIX B: super-admin handoff is TWO-STEP — pending, not-yet-root, cancellable, accept-gated", async function () {
       expect(await integrator.superAdmin()).to.equal(owner.address);
-      // Propose merchant2 — root does NOT move; it's only pending.
-      await expect(integrator.connect(owner).transferSuperAdmin(merchant2.address))
+      // Propose a new Safe: root does NOT move, it's only pending.
+      const next = await otherSafe();
+      await expect(integrator.connect(owner).transferSuperAdmin(next.address))
         .to.emit(integrator, "SuperAdminTransferStarted")
-        .withArgs(owner.address, merchant2.address);
+        .withArgs(owner.address, next.address);
       expect(await integrator.superAdmin()).to.equal(owner.address);
-      expect(await integrator.pendingSuperAdmin()).to.equal(merchant2.address);
+      expect(await integrator.pendingSuperAdmin()).to.equal(next.address);
       // The current super-admin can CANCEL a pending handoff (address(0)).
       await integrator.connect(owner).transferSuperAdmin(ethers.ZeroAddress);
       expect(await integrator.pendingSuperAdmin()).to.equal(ethers.ZeroAddress);
       // A now-stale pending address cannot accept.
-      await expect(integrator.connect(merchant2).acceptSuperAdmin()).to.be.revertedWithCustomError(
+      await expect(integrator.connect(next).acceptSuperAdmin()).to.be.revertedWithCustomError(
         integrator,
         "OnlySuperAdmin"
       );
       // Re-propose and complete: only the pending address moves root.
-      await integrator.connect(owner).transferSuperAdmin(merchant2.address);
-      await integrator.connect(merchant2).acceptSuperAdmin();
-      expect(await integrator.superAdmin()).to.equal(merchant2.address);
-      expect(await integrator.isOwner(merchant2.address)).to.equal(true);
+      await integrator.connect(owner).transferSuperAdmin(next.address);
+      await integrator.connect(next).acceptSuperAdmin();
+      expect(await integrator.superAdmin()).to.equal(next.address);
       // A fat-fingered target that can't call accept never becomes root — the
-      // old super-admin (now merchant2) can simply re-point the pending target.
-      await integrator.connect(merchant2).transferSuperAdmin(attacker.address); // a "wrong" address
-      await integrator.connect(merchant2).transferSuperAdmin(merchant1.address); // corrected before accept
+      // super-admin (now `next`) can simply re-point the pending target.
+      await integrator.connect(next).transferSuperAdmin(attacker.address); // a "wrong" address
+      await integrator.connect(next).transferSuperAdmin(merchant1.address); // corrected before accept
       expect(await integrator.pendingSuperAdmin()).to.equal(merchant1.address);
       await expect(integrator.connect(attacker).acceptSuperAdmin()).to.be.revertedWithCustomError(
         integrator,
         "OnlySuperAdmin"
       ); // the wrong target can't take root
+      // V4: nor can a plain wallet, even when it IS the pending target.
+      await expect(integrator.connect(merchant1).acceptSuperAdmin()).to.be.revertedWithCustomError(
+        integrator,
+        "InvalidAddress"
+      );
+      expect(await integrator.superAdmin()).to.equal(next.address);
     });
 
     it("FIX C: the offramp fee is charged from the merchant's buckets even when their proxy is pre-seeded with stray USDC", async function () {
@@ -3134,7 +3155,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         "setSettlementPeriod(uint256)", // configurable global settlement lock
         "setLockPeriod(bytes32,uint256)", // per-currency settlement lock override
         "lockPeriod(bytes32)",
-        "pause()", // break-glass: halt new activity
+        "pause()", // break-glass: stop new payments and links
         "unpause()",
         "adminEscheat(address,address)", // 90-day dormant-freeze fund recovery (super-admin)
         "escheatableAt(address)",
@@ -3216,7 +3237,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         integrator.connect(merchant1).withdrawFiat(USDC(20), 1, PK, "")
       );
       await mockDiamond.acceptSellOrder(orderId, "lp"); // no fee set → actual = principal
-      await integrator.deliverFiatPayout(orderId, "encPayout");
+      await integrator.connect(merchant1).deliverFiatPayout(orderId, "encPayout");
       await mockDiamond.completeSellOrder(orderId);
       await integrator.finalizeWithdrawal(orderId);
       // slot freed → a brand-new fiat withdrawal is allowed again (no brick).
@@ -3295,31 +3316,31 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       expect(await mockUsdc.balanceOf(await integrator.getAddress())).to.equal(0);
     });
 
-    it("LOW-2: finalizeWithdrawal sweeps a proxy leftover and re-credits it (capped, re-locked)", async function () {
-      await depositFor(merchant1, UPI_1, 2); // 20
+    it("LOW-2: finalizeWithdrawal gives back what the Diamond did not take (re-locked)", async function () {
+      await depositFor(merchant1, UPI_1, 3); // 30
       await increaseTime(SETTLEMENT + 60);
       const orderId = await fiatOrderId(
         integrator.connect(merchant1).withdrawFiat(USDC(20), 1, PK, "")
       );
       await mockDiamond.acceptSellOrder(orderId, "lp");
-      await integrator.deliverFiatPayout(orderId, "encPayout");
+      // The Diamond announces 25 and then takes only 20: 5 of the payout stay on the
+      // proxy. The merchant can't sweep USDC, so finalizeWithdrawal has to bring them.
+      await mockDiamond.setActualUsdtAmountOverride(orderId, USDC(25));
+      await integrator.connect(merchant1).deliverFiatPayout(orderId, "encPayout");
       await mockDiamond.completeSellOrder(orderId);
-
-      // Simulate the Diamond leaving USDC behind on the proxy (under-pull /
-      // stray transfer). Without the fix this would strand forever: the merchant
-      // can't sweep USDC and no path targets a COMPLETED order.
       const proxy = await integrator.proxyAddress(merchant1.address);
-      await mockUsdc.mint(proxy, USDC(5));
+      expect(await mockUsdc.balanceOf(proxy)).to.equal(USDC(5));
+      expect((await integrator.withdrawals(orderId)).taken).to.equal(USDC(20));
 
       const owedBefore = await integrator.totalOwed();
       await expect(integrator.finalizeWithdrawal(orderId))
         .to.emit(integrator, "WithdrawalFinalized")
-        .withArgs(merchant1.address, orderId, USDC(5)); // leftover < owedBack → full re-credit
+        .withArgs(merchant1.address, orderId, USDC(5));
       // Swept into custody and credited to the merchant — RE-LOCKED (fiat was
       // delivered, mirror the reconcile rule), so pending not available.
       const [pending, available] = await integrator.getMerchantBalance(merchant1.address);
       expect(pending).to.equal(USDC(5));
-      expect(available).to.equal(0);
+      expect(available).to.equal(USDC(5)); // the rest of the 30: 20 paid out, 5 returned
       expect(await mockUsdc.balanceOf(proxy)).to.equal(0);
       expect(await integrator.totalOwed()).to.equal(owedBefore + USDC(5));
       // Solvency: contract holds what it owes.
@@ -3340,7 +3361,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
         integrator.connect(merchant1).withdrawFiat(USDC(20), 1, PK, "")
       );
       await mockDiamond.acceptSellOrder(orderId, "lp");
-      await integrator.deliverFiatPayout(orderId, "encPayout");
+      await integrator.connect(merchant1).deliverFiatPayout(orderId, "encPayout");
       await mockDiamond.completeSellOrder(orderId);
       const owedBefore = await integrator.totalOwed();
       // #4: the clean path frees the in-flight slot — a state change the backend
@@ -3355,29 +3376,28 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       expect(w.slotFreed).to.equal(true);
     });
 
-    it("LOW-2 + M-1: leftover ABOVE owedBack is capped — remainder LEFT ON THE PROXY, not swept into surplus", async function () {
+    it("LOW-2 + M-1: USDC that is not the payout's own rest is LEFT ON THE PROXY, not swept into surplus", async function () {
       await depositFor(merchant1, UPI_1, 2); // 20
       await increaseTime(SETTLEMENT + 60);
       const orderId = await fiatOrderId(
         integrator.connect(merchant1).withdrawFiat(USDC(10), 1, PK, "")
       );
       await mockDiamond.acceptSellOrder(orderId, "lp");
-      await integrator.deliverFiatPayout(orderId, "encPayout");
+      await mockDiamond.setActualUsdtAmountOverride(orderId, USDC(14));
+      await integrator.connect(merchant1).deliverFiatPayout(orderId, "encPayout"); // takes 10
       await mockDiamond.completeSellOrder(orderId);
 
-      // Leftover (25) exceeds this order's owedBack (10). M-1: finalize now sweeps
-      // ONLY its own capped amount (10) and credits 10 — it does NOT vacuum the
-      // whole proxy. The extra 15 STAYS ON THE PROXY (it may belong to another
-      // order), rather than being pulled into unattributed surplus.
+      // Somebody sends 25 to the proxy by mistake. M-1: finalize sweeps and credits
+      // ONLY the 4 the Diamond left of this payout. The 25 STAY ON THE PROXY (they
+      // may belong to another order), rather than being pulled into surplus.
       const proxy = await integrator.proxyAddress(merchant1.address);
       await mockUsdc.mint(proxy, USDC(25));
       const owedBefore = await integrator.totalOwed();
       await expect(integrator.finalizeWithdrawal(orderId))
         .to.emit(integrator, "WithdrawalFinalized")
-        .withArgs(merchant1.address, orderId, USDC(10)); // capped at owedBack
-      // Exactly 10 swept + credited; 15 remains on the proxy, untouched.
-      expect(await mockUsdc.balanceOf(proxy)).to.equal(USDC(15));
-      expect(await integrator.totalOwed()).to.equal(owedBefore + USDC(10));
+        .withArgs(merchant1.address, orderId, USDC(4));
+      expect(await mockUsdc.balanceOf(proxy)).to.equal(USDC(25));
+      expect(await integrator.totalOwed()).to.equal(owedBefore + USDC(4));
       // No surplus was created in custody, so there is nothing to skim.
       expect(await mockUsdc.balanceOf(await integrator.getAddress())).to.equal(
         await integrator.totalOwed()
@@ -3389,13 +3409,14 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
 
     it("handoff TTL: an expired super-admin proposal cannot be accepted; a fresh one can", async function () {
       const TTL = 7 * 86400; // SUPER_ADMIN_HANDOFF_TTL (internal constant);
-      await integrator.connect(owner).transferSuperAdmin(merchant2.address);
+      const next = await otherSafe();
+      await integrator.connect(owner).transferSuperAdmin(next.address);
       expect(await integrator.pendingSuperAdminExpiry()).to.be.gt(0);
 
       // Past the TTL the stale proposal is dead — a long-forgotten (possibly
       // compromised) pending key can no longer seize root.
       await increaseTime(TTL + 60);
-      await expect(integrator.connect(merchant2).acceptSuperAdmin()).to.be.revertedWithCustomError(
+      await expect(integrator.connect(next).acceptSuperAdmin()).to.be.revertedWithCustomError(
         integrator,
         "HandoffExpired"
       );
@@ -3403,15 +3424,15 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
 
       // Re-proposing restarts the window; accepting inside it moves root and
       // clears both pending fields.
-      await integrator.connect(owner).transferSuperAdmin(merchant2.address);
-      await integrator.connect(merchant2).acceptSuperAdmin();
-      expect(await integrator.superAdmin()).to.equal(merchant2.address);
+      await integrator.connect(owner).transferSuperAdmin(next.address);
+      await integrator.connect(next).acceptSuperAdmin();
+      expect(await integrator.superAdmin()).to.equal(next.address);
       expect(await integrator.pendingSuperAdmin()).to.equal(ethers.ZeroAddress);
       expect(await integrator.pendingSuperAdminExpiry()).to.equal(0);
 
       // Cancelling zeroes the expiry too.
-      await integrator.connect(merchant2).transferSuperAdmin(merchant1.address);
-      await integrator.connect(merchant2).transferSuperAdmin(ethers.ZeroAddress);
+      await integrator.connect(next).transferSuperAdmin(merchant1.address);
+      await integrator.connect(next).transferSuperAdmin(ethers.ZeroAddress);
       expect(await integrator.pendingSuperAdminExpiry()).to.equal(0);
     });
 
@@ -3440,91 +3461,111 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
 
   // ─── The 256-bucket cap ───────────────────────────────────────────
   //
-  // This branch of _creditBucket had ZERO coverage: 895 tests, and not one
-  // reached the code that runs when a merchant already holds MAX_BUCKETS
-  // settlement buckets. That matters more than a coverage number suggests,
-  // because the comments in that branch record TWO audit findings against it —
-  // round-1 "FIX D" (it re-locked a merchant's already-spendable principal) and
-  // round-2 "#7" (the fix for D then released locked funds early). Both were
-  // bugs about whether money is spendable, in code nothing executes.
+  // The code that runs when a merchant already holds MAX_BUCKETS locked buckets
+  // once had ZERO coverage and TWO audit findings: round-1 "FIX D" (it re-locked
+  // a merchant's already-spendable principal) and round-2 "#7" (the fix for D
+  // then released locked funds early). Both were bugs about whether money is
+  // spendable.
   //
-  // It is reachable. A bucket exists per DISTINCT unlock second and is removed
-  // only once fully spent, so a merchant who keeps taking payments without
-  // withdrawing accumulates one per second-of-completion. Counter QRs raise
-  // payments per merchant, so this gets nearer, not further away.
+  // V4 rounds unlock times up to a step, so one hold needs at most 66 buckets and
+  // a normal shop never gets here. Changing the hold again and again still does,
+  // and that is how these tests fill the list.
   describe("settlement buckets at the MAX_BUCKETS cap", function () {
-    // These two fill all 256 buckets one credit at a time. That was already the
-    // slowest thing in this file, and every credit is now a DELEGATECALL into
-    // SettlementLib rather than an internal jump, which pushed it past the 40s
-    // default (measured: 43s). The cost is the harness, not the contract — a
-    // real credit is one delegatecall, not 256.
-    this.timeout(180_000);
+    // Filling all 256 buckets one credit at a time is the slowest thing in this file, and
+    // several times slower under coverage. So both tests share one full list, and have time.
+    this.timeout(600_000);
+    const MAX = 256; // MAX_BUCKETS (internal constant)
 
-    // Fill exactly MAX_BUCKETS buckets, each with its own unlock second.
-    async function fillBuckets(merchant: SignerWithAddress, upi: string, n: number) {
-      await integrator.connect(merchant).registerMerchant(upi, "Shop", INR_CODE, SECTOR);
-      // The daily limit is capped at 25 (review #4), so fill over several UTC
-      // days. A 30-day lock keeps every bucket LOCKED across those ~11 days.
-      await integrator.connect(owner).setSettlementPeriod(30 * 86400);
-      for (let i = 0; i < n; i++) {
-        if (i > 0 && i % 25 === 0) await increaseTime(86400); // next day, fresh count
-        const orderId = await placeOrder(merchant, 2);
-        await mockDiamond.simulateOrderComplete(orderId);
-        await increaseTime(1); // a distinct unlock second => a distinct bucket
-      }
-      await increaseTime(86400); // a fresh day for the test's own extra order
+    // One sale of 20 USDC under `hold`. Returns the unlock time it asks for.
+    async function sell(merchant: SignerWithAddress, hold: number): Promise<bigint> {
+      await integrator.connect(owner).setSettlementPeriod(hold);
+      const tx = await mockDiamond.simulateOrderComplete(await placeOrder(merchant, 2));
+      return unlockTime((await tx.getBlock()).timestamp, hold);
     }
 
-    it("keeps every bucket's lock state honest when the cap is hit", async function () {
-      const MAX = 256; // MAX_BUCKETS (internal constant);
+    // Fill exactly MAX_BUCKETS buckets, each with a later unlock time than the last.
+    async function fillBuckets(merchant: SignerWithAddress, upi: string, n: number) {
+      await integrator.connect(merchant).registerMerchant(upi, "Shop", INR_CODE, SECTOR);
+      // All sales fit in one day, inside the first hold: every bucket stays LOCKED.
+      await integrator.connect(owner).setLimitBounds(1, 1000, USDC(1), USDC(100));
+      await integrator.connect(owner).setDailyLimit(1000);
+      let hold = 12 * 3600; // grows to about 26 days (30 is the most allowed)
+      for (let i = 0; i < n; i++) {
+        await sell(merchant, hold);
+        hold += Math.floor(hold / 64) + 1; // one step more => a distinct bucket
+      }
+    }
+
+    /** The full list of merchant1, and the contracts it is on. */
+    async function fullList() {
       await fillBuckets(merchant1, UPI_1, MAX);
-      expect((await integrator.getMerchantBuckets(merchant1.address)).length).to.equal(MAX);
+      return { integrator, owner, mockDiamond, mockUsdc, erc721Client };
+    }
+    const startWithFullList = async () => {
+      ({ integrator, owner, mockDiamond, mockUsdc, erc721Client } = await loadFixture(fullList));
+    };
 
-      const before = await integrator.getMerchantBalance(merchant1.address);
+    // The merchant's buckets as [amount, unlock time].
+    const bucketsOf = async (merchant: SignerWithAddress): Promise<bigint[][]> =>
+      (await integrator.getMerchantBuckets(merchant.address)).map((b: any) => [
+        b.amount,
+        b.unlockTimestamp,
+      ]);
 
-      // One more credit, arriving while all existing buckets are still LOCKED.
+    it("keeps every bucket's lock state honest when the cap is hit", async function () {
+      await startWithFullList();
+      const expected = await bucketsOf(merchant1);
+      expect(expected.length).to.equal(MAX);
+
+      // One more credit, arriving while all existing buckets are still LOCKED. It
+      // joins the nearest bucket that unlocks at the same time or later. Nothing
+      // else may change: no other amount, no unlock time, no 257th bucket.
+      const middle = await sell(merchant1, 7 * DAY);
+      const host = expected.findIndex(([, unlock]) => unlock >= middle);
+      expected[host][0] += USDC(20);
+      expect(await bucketsOf(merchant1)).to.deep.equal(expected);
+
+      // A credit that unlocks last of all joins the last bucket, which takes over
+      // its time: only that newest money waits longer.
+      const latest = await sell(merchant1, 30 * DAY);
+      expect(latest).to.be.greaterThan(expected[MAX - 1][1]);
+      expected[MAX - 1] = [expected[MAX - 1][0] + USDC(20), latest];
+      expect(await bucketsOf(merchant1)).to.deep.equal(expected);
+
+      // Nothing lost and nothing free early: 258 sales of 20, all still locked.
+      const [pending, available] = await integrator.getMerchantBalance(merchant1.address);
+      expect(pending).to.equal(USDC((MAX + 2) * 20));
+      expect(available).to.equal(0);
+    });
+
+    it("does not re-lock already-matured funds when a new credit lands at the cap", async function () {
+      await startWithFullList();
+
+      // Let every bucket mature (at most 30 days), so the whole balance is spendable.
+      await increaseTime(31 * 60 * 60 * 24);
+      const matured = await integrator.getMerchantBalance(merchant1.address);
+      expect(matured.available).to.equal(USDC(MAX * 20));
+
+      // A fresh, still-LOCKED credit arrives while the array is full of
+      // UNLOCKED buckets. It takes over one of them, whose money moves into
+      // another free one.
       const orderId = await placeOrder(merchant1, 2);
       await mockDiamond.simulateOrderComplete(orderId);
 
       const after = await integrator.getMerchantBalance(merchant1.address);
-
-      // Asserted on DELTAS, not on `available` directly. Buckets one second
-      // apart keep maturing while the test places and completes an order, so
-      // `available` legitimately grows on its own — comparing it to a value read
-      // before that would test the clock, not the contract.
-      const credited = after.pending + after.available - (before.pending + before.available);
-
-      // Nothing may be lost: the credit path stays infallible at the cap.
-      expect(credited).to.be.greaterThan(0n);
-      // And the new credit must still be LOCKED — it arrived inside its own
-      // settlement window, so at least that much has to be sitting in pending.
-      expect(after.pending).to.be.greaterThanOrEqual(credited);
-      // The array must not grow past the cap.
-      expect((await integrator.getMerchantBuckets(merchant1.address)).length).to.be.lessThanOrEqual(
-        MAX
-      );
-    });
-
-    it("does not re-lock already-matured funds when a new credit lands at the cap", async function () {
-      const MAX = 256; // MAX_BUCKETS (internal constant);
-      await fillBuckets(merchant2, UPI_2, MAX);
-
-      // Let every bucket mature (30-day lock), so the whole balance is spendable.
-      await increaseTime(31 * 60 * 60 * 24);
-      const matured = await integrator.getMerchantBalance(merchant2.address);
-      expect(matured.available).to.be.greaterThan(0n);
-
-      // A fresh, still-LOCKED credit arrives while the array is full of
-      // UNLOCKED buckets — the exact mismatch the fallback path exists for.
-      const orderId = await placeOrder(merchant2, 2);
-      await mockDiamond.simulateOrderComplete(orderId);
-
-      const after = await integrator.getMerchantBalance(merchant2.address);
       // The merchant's matured money must still be spendable. Round-1 FIX D was
       // precisely this going wrong.
-      expect(after.available).to.be.greaterThanOrEqual(matured.available);
+      expect(after.available).to.equal(matured.available);
       // And the new credit must NOT have become spendable early (round-2 #7).
-      expect(after.pending).to.be.greaterThan(0n);
+      expect(after.pending).to.equal(USDC(20));
+      expect((await bucketsOf(merchant1)).length).to.equal(MAX);
+
+      // The next withdrawal pours all free money into one bucket.
+      await integrator.connect(merchant1).withdrawUSDC(USDC(20));
+      expect((await bucketsOf(merchant1)).map(([amount]) => amount)).to.have.members([
+        USDC((MAX - 1) * 20), // free
+        USDC(20), // locked
+      ]);
     });
   });
 });

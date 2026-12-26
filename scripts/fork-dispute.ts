@@ -2,16 +2,22 @@
  * FORK CHECK — link-order disputes against the REAL Base Sepolia Diamond.
  *
  *   npx hardhat node --port 8546 --fork <BASE_SEPOLIA_RPC>
- *   FORK_DISPUTE_PART=customer npx hardhat run scripts/fork-dispute.ts --network fork
+ *   FORK_P2P_MERCHANTS=0x…,0x… FORK_DISPUTE_PART=customer \
+ *     npx hardhat run scripts/fork-dispute.ts --network fork
  *
  * Run each part (customer | merchant | late) on a FRESH fork: the Diamond
  * assigns only the first new order to an LP this script can impersonate, so
  * one scenario per fork keeps it deterministic.
  *
- * Nothing here touches the live network. On a local fork it deploys the new
- * integrator + LinkRouter, whitelists them on the REAL Diamond (impersonating
- * its owner, as fork-e2e.ts does), and runs real link orders with a REAL P2P
- * merchant (impersonated) to prove that:
+ * FORK_P2P_MERCHANTS: wallets of liquidity providers that take orders on Base Sepolia.
+ *
+ * Last run for V4: 2026-12-26, on copies of Base Sepolia (chain 84532) at block 76,779,000,
+ * a fresh one for each part. All checks passed: customer 19, merchant 11, late 10.
+ *
+ * Nothing here touches the live network. On a local fork it deploys V4 under a real
+ * Safe, whitelists it on the REAL Diamond (impersonating its owner, as fork-e2e.ts
+ * does), and runs real link orders with a REAL P2P merchant (impersonated) to prove
+ * that:
  *   - a link order cancelled after the customer marked it paid can now be
  *     disputed on the Diamond — by the customer through the Router, and by
  *     the merchant directly;
@@ -23,25 +29,31 @@
  * Exits non-zero on the first failed check.
  */
 import { ethers, network } from "hardhat";
+import { errorText } from "./lib/chain";
+import { registrationCalls } from "./lib/registration";
+import {
+  as,
+  BASE_SEPOLIA,
+  check,
+  checksPassed,
+  deployV4,
+  fromEnv,
+  refused,
+  requireFork,
+  tx,
+} from "./lib/fork";
 
 const DIAMOND = process.env.FORK_DIAMOND || "0xeb0BB8E3c014D915D9B2df03aBB130a1Fb44beb9";
 const USDC = process.env.FORK_USDC || "0x4095fE4f1E636f11A95820BA2bB87F335Bd1040d";
-const P2P_CANDIDATES = (
-  process.env.FORK_P2P_MERCHANTS ||
-  "0xa8e665Ace4a4064Ef945235b280ab96A647Cdd9c,0xdFEe1f1eE786C323510B00f4BD9E7273F25f9E9c,0x8E39C979A6b611A3de9fEeAB294F4C3E3a53fFea,0xe83f9037a6deA68314d2155afB9686345DB61815"
-).split(",");
 const INR = ethers.encodeBytes32String("INR");
 const SECTOR = ethers.encodeBytes32String("Retail");
 const CIRCLE_INR = Number(process.env.FORK_CIRCLE_INR || 1);
 const PK = "04" + "ab".repeat(64);
-const USDC6 = (n: number) => BigInt(Math.round(n * 1e6));
+const USDC6 = (n: number) => BigInt(n) * 1_000_000n;
 const LAST4 = 4821n;
 
 const DIAMOND_ABI = [
   "function owner() view returns (address)",
-  "function registerIntegrator(address,bool,address)",
-  "function setIntegratorCancelCallback(address,bool)",
-  "function facetAddress(bytes4) view returns (address)",
   "function cancelOrder(uint256)",
   "function acceptOrder(uint256,string,string)",
   "function getOrdersById(uint256) view returns (tuple(uint256 amount,uint256 fiatAmount,uint256 placedTimestamp,uint256 completedTimestamp,uint256 userCompletedTimestamp,address acceptedMerchant,address user,address recipientAddr,string pubkey,string encUpi,bool userCompleted,uint8 status,uint8 orderType,tuple(uint8 raisedBy,uint8 status,uint256 redactTransId,uint256 accountNumber) disputeInfo,uint256 id,string userPubKey,string encMerchantUpi,uint256 acceptedAccountNo,uint256[] assignedAccountNos,bytes32 currency,uint256 preferredPaymentChannelConfigId,uint256 circleId))",
@@ -49,127 +61,41 @@ const DIAMOND_ABI = [
 ];
 const STATUS = ["PLACED", "ACCEPTED", "PAID", "COMPLETED", "CANCELLED"];
 
-let passed = 0;
-function check(cond: boolean, what: string) {
-  if (!cond) throw new Error(`FAILED: ${what}`);
-  passed++;
-  console.log(`  ✔ ${what}`);
-}
-async function as(addr: string) {
-  await network.provider.send("hardhat_impersonateAccount", [addr]);
-  await network.provider.send("hardhat_setBalance", [addr, "0x56BC75E2D63100000"]);
-  return ethers.getSigner(addr);
-}
-const tx = async (p: Promise<any>) => (await p).wait();
 async function warp(seconds: number) {
   await network.provider.send("evm_increaseTime", [seconds]);
   await network.provider.send("evm_mine", []);
 }
 
 async function main() {
-  if (network.name !== "fork") throw new Error("fork only — never run against a live network");
-  await network.provider.send("evm_mine", []); // the fork needs one local block before calls
-  const [deployer, merchant, agent, customer, otherMerchant, stranger] = await ethers.getSigners();
+  await requireFork(BASE_SEPOLIA);
+  const P2P_CANDIDATES = fromEnv("FORK_P2P_MERCHANTS", "liquidity providers on Base Sepolia");
+  const [, merchant, agent, customer, otherMerchant, stranger] = await ethers.getSigners();
   const diamond: any = new ethers.Contract(DIAMOND, DIAMOND_ABI, ethers.provider);
 
-  // Names a revert: our own errors, and the Diamond's error inside the proxy's CallFailed.
-  const ifaces: any[] = [];
-  const why = (e: any): string => {
-    // The revert data sits at a different depth per provider and error kind.
-    const find = (v: any, depth = 0): string | undefined => {
-      if (typeof v === "string") return /^0x[0-9a-f]{8}/i.test(v) ? v : undefined;
-      if (!v || typeof v !== "object" || depth > 4) return undefined;
-      for (const k of ["data", "error", "info", "cause"]) {
-        const r = find(v[k], depth + 1);
-        if (r) return r;
-      }
-      return undefined;
-    };
-    const data = find(e);
-    if (!data) return e?.shortMessage ?? String(e?.message ?? e).slice(0, 120);
-    for (const i of ifaces) {
-      try {
-        const p = i.parseError(data);
-        if (!p) continue;
-        if (p.name === "CallFailed") return `CallFailed(Diamond ${p.args[0].slice(0, 10)})`;
-        return p.name;
-      } catch {}
-    }
-    return `unknown ${data.slice(0, 10)}`;
-  };
-  async function refused(p: () => Promise<any>, what: string): Promise<string> {
-    try {
-      await (await p()).wait();
-    } catch (e) {
-      const reason = why(e);
-      check(true, `${what} — refused (${reason})`);
-      return reason;
-    }
-    throw new Error(`FAILED: ${what} — it went through`);
-  }
-
-  console.log("\n1. Deploy the new integrator + LinkRouter (as the deploy scripts do)");
-  const libs: Record<string, string> = {};
-  for (const n of [
-    "PaymentLinksLib",
-    "MerchantRegistryLib",
-    "SettlementLib",
-    "MerchantImportLib",
-  ]) {
-    libs[n] = await (await (await ethers.getContractFactory(n)).deploy()).getAddress();
-  }
-  const I: any = await (
-    await ethers.getContractFactory("MerchantTerminalIntegrator", { libraries: libs })
-  ).deploy(DIAMOND, USDC, []);
-  const IA = await I.getAddress();
-  const size = (await ethers.provider.getCode(IA)).length / 2 - 1;
+  console.log("\n1. Deploy V4 under a real Safe, and wire the Router");
+  const v4 = await deployV4({ diamond: DIAMOND, usdc: USDC, previous: [] });
+  const { integrator: I, router, priceClient, libraries } = v4;
+  await v4.safeCalls("setTrustedRelayer", [router.target]);
+  // Finding a known liquidity provider can take more than V4's first 5 orders a day.
+  await v4.safeCalls("setDailyLimit", [25]);
+  const size = (await ethers.provider.getCode(I.target)).length / 2 - 1;
   check(size <= 24576, `integrator fits EIP-170 (${size} bytes, ${24576 - size} free)`);
-  const client: any = await (
-    await ethers.getContractFactory("SimpleERC721Client")
-  ).deploy(IA, USDC, "Merchant Terminal Item", "MTI");
-  await tx(client.setProductPrice(2, 1));
-  const router: any = await (await ethers.getContractFactory("LinkRouter")).deploy(IA);
-  await tx(I.setTrustedRelayer(await router.getAddress()));
-  ifaces.push(
-    I.interface,
-    router.interface,
-    (await ethers.getContractFactory("UserProxy")).interface
-  );
 
   console.log("\n2. Whitelist on the REAL Diamond (fork only: impersonating its owner)");
-  // Base mainnet's Diamond now routes only registerIntegrator(address,bool,
-  // address,bool), and a registration needs a co-sign before it executes; the
-  // 3-argument form and setIntegratorCancelCallback are gone there (review
-  // #118, round 3, note 3). This script whitelists the old way, so it runs on
-  // Base Sepolia forks: say so plainly on a Diamond that has moved on, rather
-  // than failing on an unknown selector.
-  const routes = async (signature: string): Promise<boolean | null> => {
-    try {
-      return (await diamond.facetAddress(ethers.id(signature).slice(0, 10))) !== ethers.ZeroAddress;
-    } catch {
-      return null;
-    }
-  };
-  if (
-    (await routes("registerIntegrator(address,bool,address)")) === false &&
-    (await routes("registerIntegrator(address,bool,address,bool)")) === true
-  ) {
-    throw new Error(
-      "This Diamond registers integrators with registerIntegrator(address,bool,address,bool) and a co-sign (Base mainnet since Nov 2026). " +
-        "This script whitelists the old way and runs on Base Sepolia forks only; for a mainnet fork use the mainnet fork procedure."
-    );
-  }
   const dAdmin = await as(await diamond.owner());
-  await tx(diamond.connect(dAdmin).registerIntegrator(IA, false, await I.proxyImpl()));
-  await tx(diamond.connect(dAdmin).setIntegratorCancelCallback(IA, true));
-  check(true, "registered, cancel callback ON");
+  for (const c of await registrationCalls(ethers.provider, DIAMOND, I.target, v4.proxyImpl)) {
+    await tx(dAdmin.sendTransaction({ to: DIAMOND, data: c.data }));
+    check(true, c.words);
+  }
 
   console.log("\n3. A merchant and a payment link");
   await tx(I.connect(merchant).registerMerchant("0x", "Fork Dispute Shop", "INR", SECTOR));
   await tx(I.connect(otherMerchant).registerMerchant("0x", "Other Shop", "INR", SECTOR));
-  const lib: any = await ethers.getContractAt("PaymentLinksLib", libs.PaymentLinksLib);
-  const LINK = await lib.computeLinkId(merchant.address, ethers.id("fork-dispute"));
-  await tx(I.connect(merchant).createLink(LINK, USDC6(1), INR, 0, 0, "0x"));
+  const lib: any = await ethers.getContractAt("PaymentLinksLib", libraries.PaymentLinksLib);
+  const SALT = ethers.id("fork-dispute");
+  const LINK = await lib.computeLinkId(merchant.address, SALT); // the contract makes the same id
+  await tx(I.connect(merchant).createLink(SALT, USDC6(1), INR, 0, 0, "0x"));
+  check((await I.getLink(LINK)).owner === merchant.address, "the contract made the expected id");
   await tx(router.connect(merchant).registerAgent(LINK, agent.address));
   const proxy = await I.proxyAddress(merchant.address);
   check(true, `link ${LINK.slice(0, 10)}…, merchant proxy ${proxy}`);
@@ -216,7 +142,7 @@ async function main() {
     await tx(
       router
         .connect(agent)
-        .place(LINK, await client.getAddress(), 2, USDC6(1), INR, CIRCLE_INR, PK, customer.address)
+        .place(LINK, priceClient, 2, USDC6(1), INR, CIRCLE_INR, PK, customer.address)
     );
     let id = 0n;
     let lp: string | null = null;
@@ -229,16 +155,7 @@ async function main() {
         await tx(
           router
             .connect(agent)
-            .place(
-              LINK,
-              await client.getAddress(),
-              2,
-              USDC6(1),
-              INR,
-              CIRCLE_INR,
-              PK,
-              customer.address
-            )
+            .place(LINK, priceClient, 2, USDC6(1), INR, CIRCLE_INR, PK, customer.address)
         );
       }
       const ev = await router.queryFilter(router.filters.OrderPlaced(), -3);
@@ -386,10 +303,10 @@ async function main() {
   } else {
     throw new Error(`unknown FORK_DISPUTE_PART ${part} (customer | merchant | late)`);
   }
-  console.log(`\n${passed} checks passed (${part})`);
+  console.log(`\n${checksPassed()} checks passed (${part})`);
 }
 
 main().catch((e) => {
-  console.error(e);
-  process.exit(1);
+  console.error(errorText(e));
+  process.exitCode = 1;
 });

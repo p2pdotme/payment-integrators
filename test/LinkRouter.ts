@@ -1,6 +1,13 @@
 import { expect } from "chai";
 import { ethers } from "hardhat";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
+import {
+  actAs,
+  deployRouter,
+  deployTerminal,
+  linkIdOf,
+  startEachTestInTheMorning,
+} from "./helpers/merchantTerminal";
 
 /**
  * Business sector, required at registration.
@@ -10,36 +17,6 @@ import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
  * `merchants` getter and the event. 31 characters covers every real label.
  */
 const SECTOR = ethers.encodeBytes32String("Retail");
-
-/** Deploys PaymentLinksLib and returns its address, for linking. */
-async function deployPaymentLinksLib(): Promise<string> {
-  const Lib = await ethers.getContractFactory("PaymentLinksLib");
-  const lib = await Lib.deploy();
-  await lib.waitForDeployment();
-  return await lib.getAddress();
-}
-
-/**
- * Deploys every library MerchantTerminalIntegrator links against, and returns
- * the map getContractFactory wants.
- *
- * There are three now, not one. The integrator reached the EIP-170 ceiling, so
- * the registration codecs (MerchantRegistryLib) and the settlement-bucket fund
- * helpers (SettlementLib) moved out alongside the payment-link lifecycle. A
- * deploy that links only PaymentLinksLib fails with "missing links".
- */
-async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
-  const out: Record<string, string> = {
-    PaymentLinksLib: await deployPaymentLinksLib(),
-  };
-  for (const name of ["MerchantRegistryLib", "SettlementLib", "MerchantImportLib"]) {
-    const F = await ethers.getContractFactory(name);
-    const c = await F.deploy();
-    await c.waitForDeployment();
-    out[name] = await c.getAddress();
-  }
-  return out;
-}
 
 /**
  * LinkRouter — the relayer wallet, removed.
@@ -69,6 +46,8 @@ async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
  * is not what gets deployed.
  */
 describe("LinkRouter — payments without a funded relayer key", function () {
+  startEachTestInTheMorning();
+
   let owner: SignerWithAddress;
   let merchant1: SignerWithAddress;
   let merchant2: SignerWithAddress;
@@ -91,25 +70,24 @@ describe("LinkRouter — payments without a funded relayer key", function () {
   const PK = "04" + "ab".repeat(64);
   const CONFIG = ethers.hexlify(ethers.toUtf8Bytes("cfg"));
 
+  const SALT = ethers.id("salt-1");
+  const SALT2 = ethers.id("salt-2");
   let LINK: string;
   let LINK2: string;
 
   beforeEach(async function () {
-    [owner, merchant1, merchant2, agent1, agent2, customer, attacker] = await ethers.getSigners();
+    [, merchant1, merchant2, agent1, agent2, customer, attacker] = await ethers.getSigners();
 
     mockUsdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
     mockDiamond = await (
       await ethers.getContractFactory("MockDiamond")
     ).deploy(await mockUsdc.getAddress());
 
-    const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-      libraries: await deployMerchantTerminalLibs(),
-    });
-    integrator = await Integrator.deploy(
+    // `owner` is the Safe here: the one address with every power (V4).
+    ({ integrator, safe: owner } = await deployTerminal(
       await mockDiamond.getAddress(),
-      await mockUsdc.getAddress(),
-      []
-    );
+      await mockUsdc.getAddress()
+    ));
 
     erc721Client = await (
       await ethers.getContractFactory("SimpleERC721Client")
@@ -125,23 +103,20 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     await integrator.connect(merchant1).registerMerchant(enc("m1"), "Ramesh Sarees", "INR", SECTOR);
     await integrator.connect(merchant2).registerMerchant(enc("m2"), "Other Shop", "INR", SECTOR);
 
-    router = await (
-      await ethers.getContractFactory("LinkRouter")
-    ).deploy(await integrator.getAddress());
+    router = await deployRouter(await integrator.getAddress());
 
     // The whole integrator-side change: the trusted relayer is a contract that
     // holds nothing, instead of a funded EOA.
     await integrator.setTrustedRelayer(await router.getAddress());
 
-    const lib = await ethers.getContractAt("PaymentLinksLib", await deployPaymentLinksLib());
-    LINK = await lib.computeLinkId(merchant1.address, ethers.id("salt-1"));
-    LINK2 = await lib.computeLinkId(merchant1.address, ethers.id("salt-2"));
+    LINK = linkIdOf(merchant1.address, SALT);
+    LINK2 = linkIdOf(merchant1.address, SALT2);
   });
 
   // ─── Helpers ──────────────────────────────────────────────────────
 
-  const mkLink = (id: string, qty: number, maxUses = 1, as = merchant1) =>
-    integrator.connect(as).createLink(id, UNIT_PRICE * BigInt(qty), INR, 0, maxUses, CONFIG);
+  const mkLink = (salt: string, qty: number, maxUses = 1, as = merchant1) =>
+    integrator.connect(as).createLink(salt, UNIT_PRICE * BigInt(qty), INR, 0, maxUses, CONFIG);
 
   const register = (id: string, agent: SignerWithAddress, as = merchant1) =>
     router.connect(as).registerAgent(id, agent.address);
@@ -192,7 +167,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
 
   describe("a payment, end to end", function () {
     it("places, marks paid and credits the merchant — with no funded key anywhere", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
 
       // The link wallet has no balance at any point in this test.
@@ -211,7 +186,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("the merchant is resolved from the link, never from the caller", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await place(LINK, 1, agent1);
       const orderId = await lastOrderId();
@@ -224,7 +199,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("cancel releases the link's use, and needs the customer's signature", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await place(LINK, 1, agent1);
       const orderId = await lastOrderId();
@@ -239,8 +214,8 @@ describe("LinkRouter — payments without a funded relayer key", function () {
 
   describe("a link wallet is bound to exactly one link", function () {
     it("cannot place on another link, even the same merchant's", async function () {
-      await mkLink(LINK, 1);
-      await mkLink(LINK2, 1);
+      await mkLink(SALT, 1);
+      await mkLink(SALT2, 1);
       await register(LINK, agent1);
       await register(LINK2, agent2);
 
@@ -249,8 +224,8 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("cannot mark paid or cancel on another link", async function () {
-      await mkLink(LINK, 1);
-      await mkLink(LINK2, 1);
+      await mkLink(SALT, 1);
+      await mkLink(SALT2, 1);
       await register(LINK, agent1);
       await register(LINK2, agent2);
       await place(LINK2, 1, agent2);
@@ -266,12 +241,12 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("an unregistered link cannot be driven at all", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await expect(place(LINK, 1, agent1)).to.be.revertedWithCustomError(router, "NotLinkAgent");
     });
 
     it("a stranger cannot place, even naming a real link", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await expect(place(LINK, 1, attacker)).to.be.revertedWithCustomError(router, "NotLinkAgent");
     });
@@ -279,7 +254,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
 
   describe("registration is the merchant's own act", function () {
     it("only the link's owner can bind a wallet to it", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await expect(register(LINK, agent1, merchant2)).to.be.revertedWithCustomError(
         router,
         "NotLinkOwner"
@@ -290,13 +265,13 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("is write-once, so a live link's signer cannot be swapped mid-flight", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await expect(register(LINK, agent2)).to.be.revertedWithCustomError(router, "AgentAlreadySet");
     });
 
     it("refuses the zero address", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await expect(
         router.connect(merchant1).registerAgent(LINK, ethers.ZeroAddress)
       ).to.be.revertedWithCustomError(router, "ZeroAddress");
@@ -309,7 +284,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     let orderId: bigint;
 
     beforeEach(async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await place(LINK, 1, agent1);
       orderId = await lastOrderId();
@@ -330,7 +305,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("refuses a signature made for a different order", async function () {
-      await mkLink(LINK2, 1);
+      await mkLink(SALT2, 1);
       await register(LINK2, agent2);
       await place(LINK2, 1, agent2);
       const other = await lastOrderId();
@@ -347,7 +322,9 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("refuses a malformed signature rather than recovering a junk signer", async function () {
-      await expect(router.connect(agent1).markPaid(LINK, orderId, "0x1234")).to.be.reverted;
+      await expect(router.connect(agent1).markPaid(LINK, orderId, "0x1234"))
+        .to.be.revertedWithCustomError(router, "ECDSAInvalidSignatureLength")
+        .withArgs(2);
     });
   });
 
@@ -355,8 +332,8 @@ describe("LinkRouter — payments without a funded relayer key", function () {
 
   describe("our backend fully compromised", function () {
     it("holds every link wallet key, and still cannot settle or move anything", async function () {
-      await mkLink(LINK, 2, 2);
-      await mkLink(LINK2, 1);
+      await mkLink(SALT, 2, 2);
+      await mkLink(SALT2, 1);
       await register(LINK, agent1);
       await register(LINK2, agent2);
 
@@ -401,13 +378,16 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("cannot place beyond the link's own limits", async function () {
-      await mkLink(LINK, 1, 1); // one use only
+      await mkLink(SALT, 1, 1); // one use only
       await register(LINK, agent1);
       await place(LINK, 1, agent1);
 
       // The integrator's rules still bind: the Router re-implements none of
       // them, so there is no second place for them to drift.
-      await expect(place(LINK, 1, agent1)).to.be.reverted;
+      await expect(place(LINK, 1, agent1)).to.be.revertedWithCustomError(
+        integrator,
+        "LinkAlreadyUsed"
+      );
     });
   });
 
@@ -415,20 +395,27 @@ describe("LinkRouter — payments without a funded relayer key", function () {
 
   describe("the Router cannot hold or move value", function () {
     it("rejects native value sent to it directly", async function () {
-      await expect(owner.sendTransaction({ to: await router.getAddress(), value: 1n })).to.be
-        .reverted;
+      // There is no function to take it, so the call fails without an error to name.
+      await expect(
+        owner.sendTransaction({ to: await router.getAddress(), value: 1n })
+      ).to.be.revertedWithoutReason();
     });
 
     it("rejects value sent with a call", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
-      await expect(
+      const placeWith = (value: bigint) =>
         router
           .connect(agent1)
-          .place(LINK, erc721Client.target, PRODUCT_ID, 1, INR, 0, PK, customer.address, {
-            value: 1n,
-          })
-      ).to.be.reverted;
+          .place(LINK, erc721Client.target, PRODUCT_ID, 1, INR, 0, PK, customer.address, { value });
+
+      // The compiler's own check of a function that is not payable: it names no error.
+      await expect(placeWith(1n)).to.be.revertedWithoutReason();
+      // It was the value alone: the same call without it goes through.
+      const orderId = await mockDiamond.nextOrderId();
+      await expect(placeWith(0n))
+        .to.emit(router, "OrderPlaced")
+        .withArgs(LINK, orderId, customer.address);
     });
 
     it("exposes no payable function, receive or fallback", async function () {
@@ -480,7 +467,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
   describe("the remaining guards", function () {
     it("refuses to deploy against the zero address", async function () {
       const F = await ethers.getContractFactory("LinkRouter");
-      await expect(F.deploy(ethers.ZeroAddress)).to.be.revertedWithCustomError(
+      await expect(F.deploy(ethers.ZeroAddress, ethers.ZeroAddress)).to.be.revertedWithCustomError(
         router,
         "ZeroAddress"
       );
@@ -490,7 +477,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
       // Without this the order would have NO key able to settle it: the
       // customer could never mark it paid, and it would sit until TTL with
       // their fiat already sent.
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await expect(
         router
@@ -500,15 +487,17 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("refuses registering an agent for a link that does not exist", async function () {
-      await expect(router.connect(merchant1).registerAgent(LINK, agent1.address)).to.be.reverted;
+      await expect(
+        router.connect(merchant1).registerAgent(LINK, agent1.address)
+      ).to.be.revertedWithCustomError(integrator, "LinkNotFound");
     });
 
     it("catches an order/link mismatch even from a legitimate agent", async function () {
       // agent1 IS the right wallet for LINK, and the order IS real — but it
       // belongs to LINK2. Without this check the Router would forward a
       // mismatched pair and rely entirely on the integrator to notice.
-      await mkLink(LINK, 1);
-      await mkLink(LINK2, 1);
+      await mkLink(SALT, 1);
+      await mkLink(SALT2, 1);
       await register(LINK, agent1);
       await register(LINK2, agent2);
       await place(LINK2, 1, agent2);
@@ -520,7 +509,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("exposes the order owner so support can answer who may settle it", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await place(LINK, 1, agent1);
       const orderId = await lastOrderId();
@@ -531,7 +520,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
 
     it("gives mark-paid and cancel DIFFERENT digests for the same order", async function () {
       // If these collided, authorising a cancel would authorise a payment.
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await place(LINK, 1, agent1);
       const orderId = await lastOrderId();
@@ -542,7 +531,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     });
 
     it("cannot mark the same order paid twice", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await place(LINK, 1, agent1);
       const orderId = await lastOrderId();
@@ -551,12 +540,16 @@ describe("LinkRouter — payments without a funded relayer key", function () {
       const sig = await markPaidSig(LINK, orderId);
       await router.connect(agent1).markPaid(LINK, orderId, sig);
       // The signature is still valid — replay protection here is the ORDER's
-      // state, not a nonce. The Diamond refuses a second claim.
-      await expect(router.connect(agent1).markPaid(LINK, orderId, sig)).to.be.reverted;
+      // state, not a nonce. The Diamond refuses a second claim, and the merchant's
+      // proxy wraps its error in CallFailed.
+      const proxyAbi = await ethers.getContractFactory("UserProxy");
+      await expect(router.connect(agent1).markPaid(LINK, orderId, sig))
+        .to.be.revertedWithCustomError(proxyAbi, "CallFailed")
+        .withArgs(mockDiamond.interface.encodeErrorResult("OrderStatusInvalid", []));
     });
 
     it("cannot cancel an order that is already paid", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await place(LINK, 1, agent1);
       const orderId = await lastOrderId();
@@ -564,9 +557,12 @@ describe("LinkRouter — payments without a funded relayer key", function () {
       await router.connect(agent1).markPaid(LINK, orderId, await markPaidSig(LINK, orderId));
 
       // The customer's fiat has left their bank. Letting a cancel through here
-      // would strand it with the order dead and no wallet to dispute with.
-      await expect(router.connect(agent1).cancel(LINK, orderId, await cancelSig(LINK, orderId))).to
-        .be.reverted;
+      // would strand it with the order dead and no wallet to dispute with. The
+      // Diamond says no, inside the proxy's CallFailed as above.
+      const proxyAbi = await ethers.getContractFactory("UserProxy");
+      await expect(router.connect(agent1).cancel(LINK, orderId, await cancelSig(LINK, orderId)))
+        .to.be.revertedWithCustomError(proxyAbi, "CallFailed")
+        .withArgs(mockDiamond.interface.encodeErrorResult("OrderStatusInvalid", []));
     });
   });
 
@@ -577,72 +573,98 @@ describe("LinkRouter — payments without a funded relayer key", function () {
     // record only exists after the external call returns, so the write happens
     // last. That is the shape reentrancy exploits, and the guard is the reason
     // it is safe. A guard nobody has seen fire is a guard nobody knows works.
+    //
+    // So the guard must be the only thing in the way here. The hostile integrator IS
+    // the link's wallet, and the call it makes in the middle is a good one, signed by
+    // the customer where that is needed: made again after the outer call, it is accepted.
+    const LAST4 = 4821n;
+    // A fixed gas limit: an estimate only makes sure that the OUTER call has enough.
+    const GAS = { gasLimit: 1_000_000 };
+    const browserKey = new ethers.Wallet(ethers.id("the customer's browser key"));
+    const signed = async (digest: Promise<string>) =>
+      browserKey.signingKey.sign(await digest).serialized;
+
     let hostile: any;
-    let hostileRouter: any;
+    let hostileRouter: any; // connected as the hostile integrator
+
+    /** Every guarded function: arguments the Router accepts now, and the event it then emits. */
+    const CALLS: Record<string, (id: bigint) => Promise<{ args: unknown[]; event: unknown[] }>> = {
+      place: async () => ({
+        args: [LINK, erc721Client.target, PRODUCT_ID, 1, INR, 0, PK, browserKey.address],
+        event: ["OrderPlaced", LINK, await hostile.nextOrderId(), browserKey.address],
+      }),
+      markPaid: async (id) => ({
+        args: [LINK, id, await signed(hostileRouter.markPaidDigest(LINK, id))],
+        event: ["OrderMarkedPaid", LINK, id],
+      }),
+      cancel: async (id) => ({
+        args: [LINK, id, await signed(hostileRouter.cancelDigest(LINK, id))],
+        event: ["OrderCancelled", LINK, id],
+      }),
+      dispute: async (id) => ({
+        args: [LINK, id, LAST4, await signed(hostileRouter.disputeDigest(LINK, id, LAST4))],
+        event: ["OrderDisputed", LINK, id],
+      }),
+      appeal: async (id) => ({
+        args: [LINK, id, await signed(hostileRouter.appealDigest(LINK, id))],
+        event: ["OrderAppealed", LINK, id, (await hostileRouter.appealsFiled(id)) + 1n],
+      }),
+    };
+
+    /** Makes the call and returns every event of that transaction. */
+    async function send(fn: string, args: unknown[]) {
+      const receipt = await (await hostileRouter[fn](...args, GAS)).wait();
+      return receipt.logs
+        .map((l: any) => hostileRouter.interface.parseLog(l))
+        .map((e: any) => [e.name, ...e.args]);
+    }
 
     beforeEach(async function () {
       hostile = await (await ethers.getContractFactory("ReentrantIntegrator")).deploy();
-      hostileRouter = await (
-        await ethers.getContractFactory("LinkRouter")
-      ).deploy(await hostile.getAddress());
+      const wallet = await actAs(await hostile.getAddress());
+      hostileRouter = (await deployRouter(wallet.address)).connect(wallet);
       await hostile.setRouter(await hostileRouter.getAddress());
       await hostile.setLinkOwner(merchant1.address);
-      await hostileRouter.connect(merchant1).registerAgent(LINK, agent1.address);
+      await hostileRouter.connect(merchant1).registerAgent(LINK, wallet.address);
+      // Orders 1 and 2 of the customer: for the outer call, and for the one inside it.
+      for (const id of [1n, 2n]) await send("place", (await CALLS.place(id)).args);
     });
 
-    it("blocks a re-entrant place, and the outer call still records ONE order", async function () {
-      await hostile.setAttack(true, false);
+    for (const outer of Object.keys(CALLS)) {
+      it(`lets nothing in while ${outer} runs, and ${outer} does its own work once`, async function () {
+        for (const inner of Object.keys(CALLS)) {
+          const pair = `${inner} inside ${outer}`;
+          const nested = await CALLS[inner](2n);
+          await hostile.reenterWith(hostileRouter.interface.encodeFunctionData(inner, nested.args));
 
-      await hostileRouter
-        .connect(agent1)
-        .place(LINK, erc721Client.target, PRODUCT_ID, 1, INR, 0, PK, customer.address);
+          const { args, event } = await CALLS[outer](1n);
+          const events = await send(outer, args);
+          // Was the call in the middle made, did it go through, and what was the answer?
+          expect(
+            [await hostile.reentered(), await hostile.succeeded(), await hostile.answer()],
+            pair
+          ).to.deep.equal([true, false, hostileRouter.interface.getError("Reentrancy").selector]);
+          expect(events, pair).to.deep.equal([event]);
+          if (outer === "place") {
+            const [, , orderId] = event;
+            expect([...(await hostileRouter.orders(orderId))]).to.deep.equal([
+              browserKey.address,
+              LINK,
+            ]);
+          }
 
-      // The nested call was refused, not silently allowed.
-      expect(await hostile.reentryReverted()).to.equal(true);
-
-      // And the outer call completed correctly: exactly one order recorded,
-      // owned by the real customer.
-      const evs = await hostileRouter.queryFilter(hostileRouter.filters.OrderPlaced());
-      expect(evs.length).to.equal(1);
-      expect(await hostileRouter.orderCustomer(evs[0].args[1])).to.equal(customer.address);
-    });
-
-    it("blocks a re-entrant mark-paid", async function () {
-      await hostile.setAttack(true, false);
-      await hostileRouter
-        .connect(agent1)
-        .place(LINK, erc721Client.target, PRODUCT_ID, 1, INR, 0, PK, customer.address);
-      const evs = await hostileRouter.queryFilter(hostileRouter.filters.OrderPlaced());
-      const orderId = evs[0].args[1];
-
-      await hostile.setAttack(false, true);
-      const domain = {
-        name: "P2P LinkRouter",
-        version: "1",
-        chainId: (await ethers.provider.getNetwork()).chainId,
-        verifyingContract: await hostileRouter.getAddress(),
-      };
-      const sig = await customer.signTypedData(
-        domain,
-        {
-          MarkPaid: [
-            { name: "linkId", type: "bytes32" },
-            { name: "orderId", type: "uint256" },
-          ],
-        },
-        { linkId: LINK, orderId }
-      );
-
-      await hostileRouter.connect(agent1).markPaid(LINK, orderId, sig);
-      expect(await hostile.reentryReverted()).to.equal(true);
-    });
+          const { event: accepted } = await CALLS[inner](2n);
+          expect(await send(inner, nested.args), `${pair}, sent again`).to.deep.equal([accepted]);
+        }
+      });
+    }
   });
 
   // ─── Replay across deployments ────────────────────────────────────
 
   describe("signatures are bound to this chain and this Router", function () {
     it("a signature for one Router is refused by another", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await register(LINK, agent1);
       await place(LINK, 1, agent1);
       const orderId = await lastOrderId();
@@ -651,9 +673,7 @@ describe("LinkRouter — payments without a funded relayer key", function () {
       // A second Router on the same chain: same link, same order, same signer —
       // but the EIP-712 domain binds the verifying contract, so the digest
       // differs and the signature does not carry over.
-      const other = await (
-        await ethers.getContractFactory("LinkRouter")
-      ).deploy(await integrator.getAddress());
+      const other = await deployRouter(await integrator.getAddress());
 
       const digestHere = await router.markPaidDigest(LINK, orderId);
       const digestThere = await other.markPaidDigest(LINK, orderId);

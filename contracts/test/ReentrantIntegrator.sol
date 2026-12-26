@@ -3,21 +3,6 @@ pragma solidity ^0.8.28;
 
 import { IMerchantTerminalLinks } from "../interfaces/IMerchantTerminalLinks.sol";
 
-interface ILinkRouterReentry {
-    function place(
-        bytes32 linkId,
-        address client,
-        uint256 productId,
-        uint256 quantity,
-        bytes32 currency,
-        uint256 circleId,
-        string calldata pubKey,
-        address customer
-    ) external returns (uint256);
-
-    function markPaid(bytes32 linkId, uint256 orderId, bytes calldata signature) external;
-}
-
 /**
  * @title ReentrantIntegrator
  * @notice A hostile integrator, for proving the Router's reentrancy guard.
@@ -36,80 +21,68 @@ interface ILinkRouterReentry {
  * Test fixture. Nothing here ships.
  */
 contract ReentrantIntegrator is IMerchantTerminalLinks {
-    ILinkRouterReentry public router;
+    address public router;
     address public linkOwner;
-    bool public attackOnPlace;
-    bool public attackOnMarkPaid;
-
-    /// @dev Records what the re-entrant call did, so a test can assert the
-    ///      guard fired rather than the call quietly succeeding.
-    bool public reentryReverted;
     uint256 public nextOrderId = 1;
 
+    /// @dev The call to make on the Router the next time the Router calls this contract.
+    bytes public reentry;
+    /// @dev What came of it: whether it was made, whether it went through, and its answer.
+    bool public reentered;
+    bool public succeeded;
+    bytes public answer;
+
     function setRouter(address r) external {
-        router = ILinkRouterReentry(r);
+        router = r;
     }
 
     function setLinkOwner(address o) external {
         linkOwner = o;
     }
 
-    function setAttack(bool onPlace, bool onMarkPaid) external {
-        attackOnPlace = onPlace;
-        attackOnMarkPaid = onMarkPaid;
+    /// @notice In the middle of the Router's next call, call the Router again with
+    ///         `data`. The Router sees this contract as the caller, so make it the link's
+    ///         agent: otherwise that check refuses the call, and nothing is proven.
+    function reenterWith(bytes calldata data) external {
+        reentry = data;
+        reentered = false;
+        succeeded = false;
+        answer = "";
     }
 
+    function _reenter() private {
+        bytes memory data = reentry;
+        if (data.length == 0) return;
+        delete reentry; // once only
+        reentered = true;
+        (succeeded, answer) = router.call(data);
+    }
+
+    /// @dev Before the Router has recorded the order: its id only exists after this.
     function relayerPlaceOrder(
-        bytes32 linkId,
-        address client,
-        uint256 productId,
-        uint256 quantity,
-        bytes32 currency,
-        uint256 circleId,
-        string calldata pubKey
+        bytes32,
+        address,
+        uint256,
+        uint256,
+        bytes32,
+        uint256,
+        string calldata
     ) external returns (uint256 orderId) {
-        if (attackOnPlace) {
-            // Re-enter while the Router is mid-`place`, before it has recorded
-            // the order. Catching rather than bubbling lets the test see that
-            // the guard fired, instead of the whole transaction reverting for
-            // an ambiguous reason.
-            try
-                router.place(
-                    linkId,
-                    client,
-                    productId,
-                    quantity,
-                    currency,
-                    circleId,
-                    pubKey,
-                    msg.sender
-                )
-            returns (uint256) {
-                reentryReverted = false;
-            } catch {
-                reentryReverted = true;
-            }
-        }
+        _reenter();
         return nextOrderId++;
     }
 
-    function relayerMarkPaid(bytes32 linkId, uint256 orderId) external {
-        if (attackOnMarkPaid) {
-            try router.markPaid(linkId, orderId, hex"00") {
-                reentryReverted = false;
-            } catch {
-                reentryReverted = true;
-            }
-        }
+    function relayerMarkPaid(bytes32, uint256) external {
+        _reenter();
     }
 
-    /// @dev Intentionally does nothing. The interface requires it, and the
-    ///      cancel path re-enters through `relayerMarkPaid` above.
-    // solhint-disable-next-line no-empty-blocks
-    function relayerCancelOrder(bytes32, uint256) external {}
+    function relayerCancelOrder(bytes32, uint256) external {
+        _reenter();
+    }
 
-    // solhint-disable-next-line no-empty-blocks
-    function linkDispute(bytes32, uint256, uint256, bool) external {}
+    function linkDispute(bytes32, uint256, uint256, bool) external {
+        _reenter();
+    }
 
     function getLink(
         bytes32

@@ -1,67 +1,93 @@
 /**
- * REHEARSAL on a LOCAL COPY of Base mainnet. Nothing reaches mainnet.
- * Deploys the round-3 integrator (this checkout) as a test deployer, then runs
- * configure-from-v2 against it: dry run (with a Safe batch file), then APPLY, then the
- * read-back must equal V2 on every setting.
+ * REHEARSAL of the mainnet switch on a LOCAL COPY of Base mainnet. Nothing reaches mainnet.
+ *
+ * It makes a real Safe (2 of 4), deploys V4 under it with the live contracts as the
+ * previous ones, builds the Safe's first batch from what V3 says on the copy, signs it
+ * with two owners, and then compares every hold time and maximum with V3.
  *
  *   npx hardhat node --port 8546 --fork <BASE_MAINNET_RPC>
  *   npx hardhat run scripts/fork-config-rehearsal.ts --network fork
+ *
+ * FORK_PREVIOUS        optional: other previous integrators, newest first
+ * LOGS_RPC, LOG_CHUNK  optional: an RPC of Base for V3's past events, and how many blocks
+ *                      it takes per request (1000 if not given)
+ *
+ * Last run for V4: 2026-12-26, on a copy of Base mainnet (chain 8453) at block 75,437,000,
+ * with V3, V2 and V1 as the previous contracts. All 22 checks passed. The RPC must serve
+ * old blocks.
  */
-import { ethers, network } from "hardhat";
-import { configureFromV2 } from "./configure-from-v2";
+import { ethers } from "hardhat";
+import { errorText } from "./lib/chain";
+import { printCalls } from "./lib/safeBatch";
+import { firstBatch } from "./lib/safeSetup";
+import {
+  BASE,
+  bySafe,
+  check,
+  checksPassed,
+  deployV4,
+  fromEnv,
+  pastEvents,
+  refused,
+  requireFork,
+} from "./lib/fork";
 
 const DIAMOND = "0x4cad6eC90e65baBec9335cAd728DDC610c316368";
 const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-const V2 = "0xA012B6D5D6d74224C3B046780965D5EC7AAB20a5";
+const V3_V2_V1 = [
+  "0x1441d981B27392157d0670Fad43A0e3316d88409",
+  "0xA012B6D5D6d74224C3B046780965D5EC7AAB20a5",
+  "0x090f52ba89AAF85717Cce33b43bB05ab6d219e64",
+];
 
 async function main() {
-  if (network.name !== "fork") throw new Error("fork only");
-  const meta: any = await network.provider.send("hardhat_metadata", []);
-  if (Number(meta?.forkedNetwork?.chainId) !== 8453)
-    throw new Error("not a local copy of Base mainnet");
-  await network.provider.send("evm_mine", []);
-  const [deployer] = await ethers.getSigners();
-  console.log(
-    `Local copy of Base mainnet at block ${meta.forkedNetwork.forkBlockNumber}; test deployer ${deployer.address}`
+  await requireFork(BASE);
+  const previous = process.env.FORK_PREVIOUS
+    ? fromEnv("FORK_PREVIOUS", "the previous integrators, newest first")
+    : V3_V2_V1;
+
+  console.log("\n1. A real Safe, and V4 under it");
+  const d = await deployV4({ diamond: DIAMOND, usdc: USDC, previous });
+  const i = d.integrator;
+  await refused(
+    () => i.connect(d.deployer).setTrustedRelayer(d.router.target),
+    "the deploying wallet sets the Router",
+    "OnlySuperAdmin"
   );
 
-  // Deploy as the deploy script does: 4 libraries, the integrator, then V2 as the previous integrator.
-  const libs: Record<string, string> = {};
-  let gas = 0n;
-  for (const n of [
-    "PaymentLinksLib",
-    "MerchantRegistryLib",
-    "SettlementLib",
-    "MerchantImportLib",
-  ]) {
-    const c = await (await ethers.getContractFactory(n)).deploy();
-    gas += BigInt((await c.deploymentTransaction()!.wait())!.gasUsed);
-    libs[n] = await c.getAddress();
+  console.log("\n2. The Safe's first batch, from V3's settings");
+  const staff = (await ethers.getSigners()).slice(0, 4).map((s) => s.address);
+  const jobs = [["PAUSER", "SUPPORT"], ["FINANCE"], ["MANAGER", "PAUSER"], ["FACE_CHECK"]];
+  const source = await pastEvents();
+  const plan = () =>
+    firstBatch(ethers.provider, {
+      integrator: i.target,
+      router: d.router.target,
+      jobsFile: JSON.stringify(staff.map((wallet, n) => ({ wallet, jobs: jobs[n] }))),
+      ...source,
+    });
+  const batch = await plan();
+  printCalls(batch.calls);
+  for (const note of batch.notes) console.log(`Note: ${note}`);
+  await bySafe(d.safe, d.owners, batch.calls);
+
+  console.log("\n3. V4 compared with V3");
+  const v3: any = new ethers.Contract(previous[0], i.interface, ethers.provider);
+  check((await i.trustedRelayer()) === d.router.target, "the Router is set");
+  check((await i.settlementPeriod()) === (await v3.settlementPeriod()), "same general hold time");
+  for (const c of "ARS BOB BRL COP CUP ECU EGP EUR IDR INR KES MEX NGN PEN PHP USD VEN".split(
+    " "
+  )) {
+    const code = ethers.encodeBytes32String(c);
+    const same = async (name: string) => (await i[name](code)) === (await v3[name](code));
+    check((await same("lockPeriod")) && (await same("perTxCap")), `${c}: same hold and maximum`);
   }
-  // Third argument = EXTRA OWNERS (none here). Previous integrators are a separate
-  // call, as in scripts/deploy-merchant-terminal.ts (which also copies V2's roles).
-  const I: any = await (
-    await ethers.getContractFactory("MerchantTerminalIntegrator", { libraries: libs })
-  ).deploy(DIAMOND, USDC, []);
-  gas += BigInt((await I.deploymentTransaction()!.wait())!.gasUsed);
-  const IA = await I.getAddress();
-  gas += BigInt((await (await I.setPreviousIntegrators([V2])).wait()).gasUsed);
-  console.log(`New integrator (copy only): ${IA}; deploy gas (4 libraries + integrator): ${gas}`);
-
-  console.log("\n=== 1. Dry run (what differs from V2 on a fresh contract) ===");
-  await configureFromV2({ newIntegrator: IA, apply: false, safeJson: process.env.SAFE_JSON_OUT });
-
-  console.log("\n=== 2. Apply as the super admin, then read back ===");
-  const res = await configureFromV2({ newIntegrator: IA, apply: true, signer: deployer });
-
-  console.log("\n=== 3. Dry run again (must find nothing to do) ===");
-  const again = await configureFromV2({ newIntegrator: IA, apply: false });
-  const nothingLeft = again.rows.every((r: any) => r[3]);
-  console.log(nothingLeft ? "Nothing left to change." : "Something still differs!");
-  if (!res.ok || !nothingLeft) process.exitCode = 1;
+  check((await i.dailyLimit()) === 5n, "sales per day start at 5, whatever V3 has");
+  check((await plan()).calls.length === 0, "a second plan finds nothing to do");
+  console.log(`\n${checksPassed()} checks passed`);
 }
 
 main().catch((e) => {
-  console.error(e?.shortMessage ?? e?.message ?? e);
-  process.exit(1);
+  console.error(errorText(e));
+  process.exitCode = 1;
 });

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import { MerchantTypes } from "./MerchantTypes.sol";
+import { IOrderFlow } from "../../interfaces/IOrderFlow.sol";
 
 /**
  * @title SettlementLib
@@ -28,163 +29,184 @@ import { MerchantTypes } from "./MerchantTypes.sol";
  * variable, and wrapping it in a struct to make it passable would relocate the
  * one number the solvency invariant is written against. So creditBucket RETURNS
  * what it credited and the integrator adds it to totalOwed itself: the global
- * accounting stays in the contract that owns it, and this library's job is only
+ * accounting stays in the contract that owns it, and this library changes only
  * the bucket array.
  *
  * Because these are public library functions they are reached by DELEGATECALL,
- * so every storage reference resolves in the INTEGRATOR's storage. The merge
- * logic below is the audited version, copied rather than rewritten — including
- * the round-1 FIX D and round-2 #7 comments, which record two real bugs found in
- * exactly this code.
+ * so every storage reference resolves in the INTEGRATOR's storage.
+ *
+ * THE LIST OF BUCKETS (V4)
+ * Every sale is recorded inside the Diamond's completion call, so a credit has to be
+ * cheap and may never fail, and it must not touch money that was credited before:
+ *   1. unlock times sit on a grid of about 1/64 of the hold (the integrator's
+ *      _unlockAt), so sales close together share a bucket and one hold needs at
+ *      most 65 locked ones;
+ *   2. a new sale reuses a bucket whose money is already free, after moving that
+ *      money into another free bucket. So a credit reads one storage slot per
+ *      bucket, changes at most two buckets and deletes nothing;
+ *   3. withdrawals clean up (_compact), in the merchant's own transaction;
+ *   4. only changing the hold again and again can still fill the list. Even then a
+ *      credit is not refused: the amount joins a locked bucket (_joinLater).
  */
 library SettlementLib {
     error InsufficientAvailableBalance();
 
-    /// @dev Bucket-array cap. Mirrors the integrator's public constant of the
-    ///      same name; both must stay in step, and the integrator keeps its own
-    ///      so the value stays readable on-chain.
+    /// @dev Cap on a merchant's LOCKED buckets, which bounds every loop here. One
+    ///      bucket of free money may come on top.
     uint256 internal constant MAX_BUCKETS = 256;
 
+    /// @dev "No such bucket".
+    uint256 private constant NONE = type(uint256).max;
+
+    /// @dev What the integrator needs from the Diamond's order record. The full
+    ///      record is large, and decoding it in the integrator cost more bytes than
+    ///      this call: `orderFacts` decodes it here and returns six plain values.
+    struct OrderFacts {
+        uint256 amount;
+        uint256 placedTimestamp;
+        address recipientAddr;
+        uint8 status;
+        uint8 disputeStatus;
+        uint8 disputeRaisedBy;
+    }
+
+    /// @notice The Diamond's own record of `orderId`, reduced to OrderFacts.
+    function orderFacts(address diamond, uint256 orderId) public view returns (OrderFacts memory) {
+        IOrderFlow.OrderView memory o = IOrderFlow(diamond).getOrdersById(orderId);
+        return
+            OrderFacts({
+                amount: o.amount,
+                placedTimestamp: o.placedTimestamp,
+                recipientAddr: o.recipientAddr,
+                status: o.status,
+                disputeStatus: o.disputeInfo.status,
+                disputeRaisedBy: o.disputeInfo.raisedBy
+            });
+    }
+
+    /// @notice Record `amount` for the merchant, free after `unlockTimestamp`.
+    ///         Refuses nothing and drops nothing. Returns what it credited, for the
+    ///         caller's `totalOwed`.
+    /// @dev Money never crosses the locked/free line, in either direction: free
+    ///      money is not locked again, and locked money is never free early.
     function creditBucket(
         MerchantTypes.Merchant storage m,
         uint256 amount,
         uint256 unlockTimestamp
     ) public returns (uint256 credited) {
         if (amount == 0) return 0;
-        credited = amount;
-        compact(m);
-        // Fold into an existing bucket sharing this unlock window if present.
-        uint256 len = m.buckets.length;
+        MerchantTypes.SettlementBucket[] storage b = m.buckets;
+        uint256 len = b.length;
+
+        // Only the unlock times are read here: one storage slot per bucket.
+        uint256 free = NONE; // the first bucket whose money is free
+        uint256 spare = NONE; // the last one, if there are two or more
         for (uint256 i = 0; i < len; i++) {
-            if (m.buckets[i].unlockTimestamp == unlockTimestamp) {
-                m.buckets[i].amount += amount;
-                return credited;
+            uint256 ts = b[i].unlockTimestamp;
+            if (ts == unlockTimestamp) {
+                b[i].amount += amount;
+                return amount;
+            }
+            if (ts < block.timestamp) {
+                if (free == NONE) free = i;
+                else spare = i;
             }
         }
-        // No matching window — must append. If at the cap, fold the new credit
-        // into an existing bucket rather than revert: this keeps the credit path
-        // infallible (a completed deposit can ALWAYS be recorded).
-        //
-        // AUDIT FIX D (round 1) + #7 (round 2): the merge must never move funds
-        // across the locked/unlocked boundary in EITHER direction — it must not
-        // re-lock a merchant's already-spendable principal (the round-1 concern),
-        // and it must not make a still-locked incoming credit spendable early (the
-        // round-2 regression). We enforce that by folding ONLY into a bucket whose
-        // lock-state MATCHES the incoming credit:
-        //   • incoming LOCKED   → fold into the oldest still-LOCKED bucket, adopting
-        //     max(hostTs, incomingTs) so neither unlocks earlier than intended.
-        //   • incoming UNLOCKED → fold into the oldest already-UNLOCKED bucket,
-        //     leaving its (past) timestamp untouched — both stay spendable.
-        if (m.buckets.length >= MAX_BUCKETS) {
-            bool incomingLocked = unlockTimestamp >= block.timestamp;
-            // Find the oldest bucket whose lock-state MATCHES the incoming credit.
-            uint256 target = type(uint256).max;
-            uint256 targetTs = type(uint256).max;
-            for (uint256 i = 0; i < len; i++) {
-                uint256 ts = m.buckets[i].unlockTimestamp;
-                bool bucketLocked = ts >= block.timestamp;
-                if (bucketLocked == incomingLocked && ts < targetTs) {
-                    targetTs = ts;
-                    target = i;
-                }
+
+        if (unlockTimestamp < block.timestamp) {
+            // Free at once: it joins the free money.
+            if (free != NONE) {
+                b[free].amount += amount;
+                return amount;
             }
-            if (target != type(uint256).max) {
-                // Same-state merge: locked→locked adopts the later unlock (never
-                // early); unlocked→unlocked keeps the past timestamp (stays
-                // spendable). The timestamp bump only ever applies to a locked
-                // host, so it can never re-lock already-spendable principal.
-                if (incomingLocked && unlockTimestamp > m.buckets[target].unlockTimestamp) {
-                    m.buckets[target].unlockTimestamp = unlockTimestamp;
-                }
-                m.buckets[target].amount += amount;
-                return credited;
-            }
-            // BUG FIX (#7 fallback): no same-state host exists (all 256 buckets are
-            // the OPPOSITE lock-state). Folding into a mismatched bucket would
-            // corrupt fund availability — re-locking incoming unlocked funds, or
-            // re-locking a host's already-spendable principal (the exact bugs #7/D
-            // fixed). Instead, coalesce the two oldest SAME-state EXISTING buckets
-            // (all buckets share the opposite state, so a same-state pair always
-            // exists) to free one slot, then append the incoming credit as its own
-            // correctly-timestamped bucket. Every bucket keeps its true lock-state;
-            // nothing is re-locked or unlocked early. This is a rare cap edge (256
-            // buckets all one state, incoming the other, no exact-ts match).
-            uint256 a = type(uint256).max;
-            uint256 aTs = type(uint256).max;
-            uint256 b = type(uint256).max;
-            uint256 bTs = type(uint256).max;
-            for (uint256 i = 0; i < len; i++) {
-                uint256 ts = m.buckets[i].unlockTimestamp; // all are !incomingLocked here
-                if (ts < aTs) {
-                    b = a;
-                    bTs = aTs;
-                    a = i;
-                    aTs = ts;
-                } else if (ts < bTs) {
-                    b = i;
-                    bTs = ts;
-                }
-            }
-            // Merge b into a using the safe (later) timestamp — both share the
-            // opposite lock-state, so max() never crosses the locked/unlocked line.
-            if (bTs > aTs) m.buckets[a].unlockTimestamp = bTs;
-            m.buckets[a].amount += m.buckets[b].amount;
-            m.buckets[b].amount = 0;
-            compact(m); // drop the now-zeroed slot, freeing room to append
+        } else if (spare != NONE) {
+            // Two free buckets become one, and the other takes the sale.
+            b[free].amount += b[spare].amount;
+            b[spare].amount = amount;
+            b[spare].unlockTimestamp = unlockTimestamp;
+            return amount;
+        } else if (len >= MAX_BUCKETS) {
+            _joinLater(b, amount, unlockTimestamp);
+            return amount;
         }
-        m.buckets.push(
+        b.push(
             MerchantTypes.SettlementBucket({ amount: amount, unlockTimestamp: unlockTimestamp })
         );
+        return amount;
     }
 
-    /// @dev Removes ALL fully-spent (amount == 0) buckets, preserving order of
-    ///      the live ones. A stable compaction: spent buckets can appear
-    ///      anywhere (a locked bucket can sit in front of a spent unlocked
-    ///      one), so a head-only pass would leave interior zeros and let the
-    ///      array drift toward MAX_BUCKETS. This pass reclaims every zero.
-    function compact(MerchantTypes.Merchant storage m) public {
-        uint256 len = m.buckets.length;
-        uint256 write = 0;
-        for (uint256 read = 0; read < len; read++) {
-            if (m.buckets[read].amount != 0) {
-                if (write != read) {
-                    m.buckets[write] = m.buckets[read];
-                }
-                write++;
-            }
+    /// @dev The list is full (see the header, 4). `amount` joins the nearest bucket
+    ///      that unlocks later: it waits longer, and nobody else's money moves. If it
+    ///      would unlock last of all, it joins the last bucket, which takes over its
+    ///      time: the money in that one bucket then waits as long as the new amount.
+    function _joinLater(
+        MerchantTypes.SettlementBucket[] storage b,
+        uint256 amount,
+        uint256 unlockTimestamp
+    ) private {
+        uint256 len = b.length;
+        uint256 host = NONE; // the nearest bucket that unlocks later
+        uint256 last = 0; // the one that unlocks last of all
+        for (uint256 i = 0; i < len; i++) {
+            uint256 ts = b[i].unlockTimestamp;
+            if (ts > unlockTimestamp && (host == NONE || ts < b[host].unlockTimestamp)) host = i;
+            if (ts > b[last].unlockTimestamp) last = i;
         }
-        // Pop the tail left after compaction (len - write spent slots).
-        while (m.buckets.length > write) {
-            m.buckets.pop();
+        if (host == NONE) {
+            host = last;
+            b[host].unlockTimestamp = unlockTimestamp;
+        }
+        b[host].amount += amount;
+    }
+
+    /// @dev Pours all free money into one bucket and drops every other free or empty
+    ///      one. The gap a dropped bucket leaves is filled with the last one, so the
+    ///      list is in NO particular order.
+    /// @return free Where the free money is, or NONE if there is none.
+    function _compact(MerchantTypes.Merchant storage m) private returns (uint256 free) {
+        MerchantTypes.SettlementBucket[] storage b = m.buckets;
+        free = NONE;
+        uint256 i = 0;
+        while (i < b.length) {
+            uint256 amount = b[i].amount;
+            if (amount != 0) {
+                if (b[i].unlockTimestamp >= block.timestamp) {
+                    i++; // still locked: stays as it is
+                    continue;
+                }
+                if (free == NONE) {
+                    free = i++; // the first free bucket collects the others
+                    continue;
+                }
+                b[free].amount += amount;
+            }
+            uint256 end = b.length - 1;
+            if (i != end) b[i] = b[end];
+            b.pop();
         }
     }
 
     /**
-     * @notice Deduct `amount` from a merchant's UNLOCKED buckets, oldest first.
-     * @dev Reverts `InsufficientAvailableBalance` if the unlocked total is short.
-     *      Buckets are pushed chronologically, so index order IS age order.
+     * @notice Take `amount` out of a merchant's free money.
+     * @dev Reverts `InsufficientAvailableBalance` if there is not enough. Cleans up
+     *      the list first, so it is short again for the sales that follow.
      *
      *      Does not touch `totalOwed` — see this file's header. The caller
      *      decrements it after this returns, which is safe because a shortfall
-     *      reverts here before any state changes.
+     *      reverts here.
      */
     function deductUnlocked(MerchantTypes.Merchant storage m, uint256 amount) public {
-        uint256 unlocked = 0;
-        uint256 len = m.buckets.length;
-        for (uint256 i = 0; i < len; i++) {
-            if (m.buckets[i].unlockTimestamp < block.timestamp) {
-                unlocked += m.buckets[i].amount;
-            }
-        }
-        if (unlocked < amount) revert InsufficientAvailableBalance();
+        uint256 free = _compact(m);
+        uint256 available = free == NONE ? 0 : m.buckets[free].amount;
+        if (available < amount) revert InsufficientAvailableBalance();
+        if (free != NONE) m.buckets[free].amount = available - amount;
+    }
 
-        uint256 remaining = amount;
-        for (uint256 i = 0; i < len && remaining > 0; i++) {
-            MerchantTypes.SettlementBucket storage b = m.buckets[i];
-            if (b.unlockTimestamp >= block.timestamp || b.amount == 0) continue;
-            uint256 take = b.amount < remaining ? b.amount : remaining;
-            b.amount -= take;
-            remaining -= take;
-        }
+    /// @notice Empty the merchant's list, locked and free (adminEscheat).
+    /// @return amount Everything that was in it.
+    function takeAll(MerchantTypes.Merchant storage m) public returns (uint256 amount) {
+        uint256 len = m.buckets.length;
+        for (uint256 i = 0; i < len; i++) amount += m.buckets[i].amount;
+        delete m.buckets;
     }
 }

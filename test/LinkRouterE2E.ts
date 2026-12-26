@@ -1,6 +1,8 @@
 import { expect } from "chai";
 import { ethers } from "hardhat";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
+import { time } from "@nomicfoundation/hardhat-network-helpers";
+import { deployRouter, deployTerminal, linkIdOf } from "./helpers/merchantTerminal";
 
 /**
  * Business sector, required at registration.
@@ -10,36 +12,6 @@ import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
  * `merchants` getter and the event. 31 characters covers every real label.
  */
 const SECTOR = ethers.encodeBytes32String("Retail");
-
-/** Deploys PaymentLinksLib and returns its address, for linking. */
-async function deployPaymentLinksLib(): Promise<string> {
-  const Lib = await ethers.getContractFactory("PaymentLinksLib");
-  const lib = await Lib.deploy();
-  await lib.waitForDeployment();
-  return await lib.getAddress();
-}
-
-/**
- * Deploys every library MerchantTerminalIntegrator links against, and returns
- * the map getContractFactory wants.
- *
- * There are three now, not one. The integrator reached the EIP-170 ceiling, so
- * the registration codecs (MerchantRegistryLib) and the settlement-bucket fund
- * helpers (SettlementLib) moved out alongside the payment-link lifecycle. A
- * deploy that links only PaymentLinksLib fails with "missing links".
- */
-async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
-  const out: Record<string, string> = {
-    PaymentLinksLib: await deployPaymentLinksLib(),
-  };
-  for (const name of ["MerchantRegistryLib", "SettlementLib", "MerchantImportLib"]) {
-    const F = await ethers.getContractFactory(name);
-    const c = await F.deploy();
-    await c.waitForDeployment();
-    out[name] = await c.getAddress();
-  }
-  return out;
-}
 
 /**
  * The relayer-removal design, end to end, through a REAL ERC-4337 EntryPoint.
@@ -76,7 +48,7 @@ async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
  *      makes the per-link ceiling a real bound rather than a hopeful one.
  */
 describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
-  let owner: SignerWithAddress;
+  let deployer: SignerWithAddress; // deploys the paymaster and pays its deposit
   let merchant: SignerWithAddress;
   let bundler: SignerWithAddress;
   let sponsorSigner: SignerWithAddress; // stands in for our verifier endpoint
@@ -105,6 +77,7 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
   const PK = "04" + "ab".repeat(64);
   const CONFIG = ethers.hexlify(ethers.toUtf8Bytes("cfg"));
 
+  const SALT = ethers.id("salt-1");
   let LINK: string;
 
   // ─── ERC-4337 plumbing ────────────────────────────────────────────
@@ -121,14 +94,17 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
    * miniature.
    *
    * @param sponsor Whether our verifier approves. `false` signs with the wrong
-   *        key, which is precisely what a refusal looks like on-chain.
+   *        key, which is precisely what a refusal looks like on-chain. "none" names
+   *        no sponsor at all, so the wallet would have to pay by itself.
+   * @param callGas Gas for the wallet's own call. A batch needs more than one call.
    */
   async function sendUserOp(opts: {
     sender: string;
     callData: string;
     signer: any;
     initCode?: string;
-    sponsor?: boolean;
+    sponsor?: boolean | "none";
+    callGas?: bigint;
   }) {
     const { sender, callData, signer } = opts;
     const initCode = opts.initCode ?? "0x";
@@ -158,26 +134,28 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
       nonce,
       initCode,
       callData,
-      accountGasLimits: pack2(900_000n, 900_000n),
+      accountGasLimits: pack2(900_000n, opts.callGas ?? 900_000n),
       preVerificationGas: 200_000n,
       gasFees: pack2(2_000_000_000n, 2_000_000_000n),
-      paymasterAndData: paymasterStub,
+      paymasterAndData: sponsor === "none" ? "0x" : paymasterStub,
       signature: "0x" + "00".repeat(65),
     };
 
     // 1. Our verifier decides. Asking the paymaster for the hash rather than
     //    re-deriving it is what the real off-chain service does.
-    const sponsorHash = await paymaster.getHash(op, validUntil, validAfter);
-    const sponsorSig = await (sponsor ? sponsorSigner : attacker).signMessage(
-      ethers.getBytes(sponsorHash)
-    );
-    op.paymasterAndData = ethers.concat([
-      paymasterAddr,
-      ethers.zeroPadValue(ethers.toBeHex(300_000n), 16),
-      ethers.zeroPadValue(ethers.toBeHex(100_000n), 16),
-      timestamps,
-      sponsorSig,
-    ]);
+    if (sponsor !== "none") {
+      const sponsorHash = await paymaster.getHash(op, validUntil, validAfter);
+      const sponsorSig = await (sponsor ? sponsorSigner : attacker).signMessage(
+        ethers.getBytes(sponsorHash)
+      );
+      op.paymasterAndData = ethers.concat([
+        paymasterAddr,
+        ethers.zeroPadValue(ethers.toBeHex(300_000n), 16),
+        ethers.zeroPadValue(ethers.toBeHex(100_000n), 16),
+        timestamps,
+        sponsorSig,
+      ]);
+    }
 
     // 2. The link's own key signs the operation.
     const userOpHash = await entryPoint.getUserOpHash(op);
@@ -229,6 +207,12 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
       "function execute(address dest, uint256 value, bytes func)",
     ]).encodeFunctionData("execute", [target, 0, data]);
 
+  /** SimpleAccount.executeBatch: several calls to `target` in one transaction, no value. */
+  const executeBatch = (target: string, calls: string[]) =>
+    new ethers.Interface([
+      "function executeBatch(address[] dest, uint256[] value, bytes[] func)",
+    ]).encodeFunctionData("executeBatch", [calls.map(() => target), [], calls]);
+
   async function sign712(
     action: "MarkPaid" | "Cancel",
     linkId: string,
@@ -255,21 +239,17 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
   // ─── Setup ────────────────────────────────────────────────────────
 
   beforeEach(async function () {
-    [owner, merchant, bundler, sponsorSigner, customer, attacker] = await ethers.getSigners();
+    [deployer, merchant, bundler, sponsorSigner, customer, attacker] = await ethers.getSigners();
 
     mockUsdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
     mockDiamond = await (
       await ethers.getContractFactory("MockDiamond")
     ).deploy(await mockUsdc.getAddress());
 
-    const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-      libraries: await deployMerchantTerminalLibs(),
-    });
-    integrator = await Integrator.deploy(
+    ({ integrator } = await deployTerminal(
       await mockDiamond.getAddress(),
-      await mockUsdc.getAddress(),
-      []
-    );
+      await mockUsdc.getAddress()
+    ));
 
     erc721Client = await (
       await ethers.getContractFactory("SimpleERC721Client")
@@ -283,9 +263,7 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
     await mockUsdc.mint(await mockDiamond.getAddress(), USDC(100000));
     await integrator.connect(merchant).registerMerchant(enc("m"), "Ramesh Sarees", "INR", SECTOR);
 
-    router = await (
-      await ethers.getContractFactory("LinkRouter")
-    ).deploy(await integrator.getAddress());
+    router = await deployRouter(await integrator.getAddress());
     await integrator.setTrustedRelayer(await router.getAddress());
 
     // ─── Account abstraction, the real thing ───
@@ -299,11 +277,10 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
 
     // The sponsor funds and stakes ITS OWN deposit. This is the money that pays
     // for every payment — note that none of it ever touches a link wallet.
-    await paymaster.connect(owner).deposit({ value: ethers.parseEther("10") });
-    await paymaster.connect(owner).addStake(1, { value: ethers.parseEther("1") });
+    await paymaster.connect(deployer).deposit({ value: ethers.parseEther("10") });
+    await paymaster.connect(deployer).addStake(1, { value: ethers.parseEther("1") });
 
-    const lib = await ethers.getContractAt("PaymentLinksLib", await deployPaymentLinksLib());
-    LINK = await lib.computeLinkId(merchant.address, ethers.id("salt-" + Date.now()));
+    LINK = linkIdOf(merchant.address, SALT);
 
     // A fresh key for this link, exactly as `createLinkWallet` does. Its
     // smart-account address is CALCULATED here — nothing is deployed yet.
@@ -324,7 +301,7 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
     factory["getAddress(address,uint256)"](owner, salt);
 
   const mkLink = (maxUses = 3) =>
-    integrator.connect(merchant).createLink(LINK, UNIT_PRICE, INR, 0, maxUses, CONFIG);
+    integrator.connect(merchant).createLink(SALT, UNIT_PRICE, INR, 0, maxUses, CONFIG);
 
   const registerAgent = () => router.connect(merchant).registerAgent(LINK, linkWallet);
 
@@ -473,7 +450,9 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
           signer: linkKey,
           sponsor: false,
         })
-      ).to.be.reverted;
+      )
+        .to.be.revertedWithCustomError(entryPoint, "FailedOp")
+        .withArgs(0, "AA34 signature error"); // AA3x is the EntryPoint's code for the sponsor
 
       // No order, and the link's use was not consumed.
       expect((await integrator.getLink(LINK)).uses).to.equal(0);
@@ -487,6 +466,29 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
       // leave empty and safe to lose.
       expect(await entryPoint.balanceOf(linkWallet)).to.equal(0);
       expect(await ethers.provider.getBalance(linkWallet)).to.equal(0);
+
+      const sponsorBefore = await entryPoint.balanceOf(await paymaster.getAddress());
+      const payment = {
+        sender: linkWallet,
+        initCode: initCodeForWallet(),
+        callData: execute(await router.getAddress(), placeCall()),
+        signer: linkKey,
+      };
+      await expect(sendUserOp({ ...payment, sponsor: "none" }))
+        .to.be.revertedWithCustomError(entryPoint, "FailedOp")
+        .withArgs(0, "AA21 didn't pay prefund");
+
+      // Nothing changed: no wallet, no used nonce, no order, no used link, and the
+      // sponsor did not pay either.
+      expect(await ethers.provider.getCode(linkWallet)).to.equal("0x");
+      expect(await entryPoint.getNonce(linkWallet, 0)).to.equal(0n);
+      expect(await mockDiamond.nextOrderId()).to.equal(1n);
+      expect((await integrator.getLink(LINK)).uses).to.equal(0);
+      expect(await entryPoint.balanceOf(await paymaster.getAddress())).to.equal(sponsorBefore);
+
+      // Only the sponsor was missing: with one, the same payment goes through.
+      await sendOk(payment);
+      expect((await integrator.getLink(LINK)).uses).to.equal(1);
     });
   });
 
@@ -580,11 +582,11 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
       await registerAgent();
 
       // A second link, with its own wallet.
-      const lib = await ethers.getContractAt("PaymentLinksLib", await deployPaymentLinksLib());
-      const LINK2 = await lib.computeLinkId(merchant.address, ethers.id("salt2-" + Date.now()));
+      const SALT2 = ethers.id("salt-2");
+      const LINK2 = linkIdOf(merchant.address, SALT2);
       const key2 = ethers.Wallet.createRandom();
       const wallet2 = await predictWallet(key2.address);
-      await integrator.connect(merchant).createLink(LINK2, UNIT_PRICE, INR, 0, 1, CONFIG);
+      await integrator.connect(merchant).createLink(SALT2, UNIT_PRICE, INR, 0, 1, CONFIG);
       await router.connect(merchant).registerAgent(LINK2, wallet2);
 
       // link 1's wallet, driving link 2. Rejected on the address, not on a list.
@@ -638,6 +640,155 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
       expect(await ethers.provider.getCode(linkWallet)).to.not.equal("0x");
       const acct = await ethers.getContractAt("SimpleAccount", linkWallet);
       expect(await acct.owner()).to.equal(linkKey.address);
+    });
+  });
+
+  // ─── Several calls in ONE transaction ─────────────────────────────
+
+  describe("several calls in one transaction", function () {
+    // Shops and link wallets are smart accounts, so one transaction can hold several
+    // calls. A switch the first call turns on stays on until the transaction ends,
+    // unless the contract turns it off again. If it forgets, the next call is judged
+    // by the wrong rules.
+    let unitClient: any; // V4's price client: one unit costs 0.000001 USDC
+
+    beforeEach(async function () {
+      unitClient = await (await ethers.getContractFactory("TerminalPriceClient")).deploy();
+      // `merchant`'s link LINK: the customer enters the amount, any number of times.
+      await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
+    });
+
+    /** A customer's payment of `amount` on an open-amount link. */
+    const payCall = (linkId: string, amount: bigint, who = customer) =>
+      routerCall("place", [linkId, unitClient.target, 1, amount, INR, 1, PK, who.address]);
+
+    it("two customers pay on one link: both orders are placed, then both are marked paid", async function () {
+      // The Router is locked while it handles a call. If it stayed locked afterwards,
+      // the second customer in the same transaction would be refused.
+      const customer2 = (await ethers.getSigners())[6];
+      await registerAgent();
+      const first = await mockDiamond.nextOrderId();
+      const second = first + 1n;
+
+      await sendOk({
+        sender: linkWallet,
+        initCode: initCodeForWallet(),
+        callData: executeBatch(await router.getAddress(), [
+          payCall(LINK, USDC(5)),
+          payCall(LINK, USDC(6), customer2),
+        ]),
+        signer: linkKey,
+        callGas: 2_000_000n,
+      });
+      expect(await router.orderCustomer(first)).to.equal(customer.address);
+      expect(await router.orderCustomer(second)).to.equal(customer2.address);
+      expect((await mockDiamond.orders(first)).amount).to.equal(USDC(5));
+      expect((await mockDiamond.orders(second)).amount).to.equal(USDC(6));
+      expect((await integrator.getLink(LINK)).uses).to.equal(2);
+
+      await mockDiamond.simulateOrderAccepted(first);
+      await mockDiamond.simulateOrderAccepted(second);
+      await sendOk({
+        sender: linkWallet,
+        callData: executeBatch(await router.getAddress(), [
+          routerCall("markPaid", [LINK, first, await sign712("MarkPaid", LINK, first, customer)]),
+          routerCall("markPaid", [
+            LINK,
+            second,
+            await sign712("MarkPaid", LINK, second, customer2),
+          ]),
+        ]),
+        signer: linkKey,
+      });
+      expect((await mockDiamond.orders(first)).paid).to.equal(true);
+      expect((await mockDiamond.orders(second)).paid).to.equal(true);
+    });
+
+    describe("a shop pays out, then a customer pays on a link", function () {
+      // Both orders reach validateOrder with a shop's proxy as the user. The payout is
+      // no sale, so the sale limits do not apply to it. The link order right after it
+      // is a sale, and they do.
+      const DAY = 86400;
+      let shop: any; // a smart account: an INR shop, and the wallet of both links
+      let ownLink: string; // the shop's own link. LINK belongs to `merchant`.
+      let proxyAbi: any; // for its error CallFailed, which wraps the reason
+
+      beforeEach(async function () {
+        proxyAbi = await ethers.getContractFactory("UserProxy");
+        const shopKey = (await ethers.getSigners())[6];
+        await factory.createAccount(shopKey.address, 0);
+        shop = await ethers.getContractAt(
+          "SimpleAccount",
+          await predictWallet(shopKey.address),
+          shopKey
+        );
+        const asShop = (contract: any, fn: string, args: any[]) =>
+          shop.execute(contract.target, 0, contract.interface.encodeFunctionData(fn, args));
+        await asShop(integrator, "registerMerchant", [enc("s"), "Smart Shop", "INR", SECTOR]);
+
+        // One finished sale of 20 USDC whose hold is over. Early in a UTC day, so that
+        // it still counts as a sale of today in the tests.
+        await time.increaseTo((Math.floor((await time.latest()) / DAY) + 1) * DAY);
+        const sale = await mockDiamond.nextOrderId();
+        await asShop(integrator, "userPlaceOrder", [unitClient.target, 1, USDC(20), INR, 1, PK]);
+        await mockDiamond.simulateOrderComplete(sale);
+        await time.increase(3600);
+        expect(await money()).to.deep.equal([0n, USDC(20)]);
+
+        ownLink = linkIdOf(shop.target, 1);
+        await asShop(integrator, "createLink", [1, 0, INR, 0, 0, CONFIG]);
+        await asShop(router, "registerAgent", [ownLink, shop.target]);
+        await router.connect(merchant).registerAgent(LINK, shop.target);
+      });
+
+      /** The shop's USDC: [locked, free]. */
+      const money = async () => [...(await integrator.getMerchantBalance(shop.target))].slice(0, 2);
+
+      /** One transaction: 10 USDC to the shop's bank, then `amount` paid on `linkId`. */
+      const payoutThenPayment = (linkId: string, amount: bigint) =>
+        shop.executeBatch(
+          [integrator.target, router.target],
+          [],
+          [
+            integrator.interface.encodeFunctionData("withdrawFiat", [USDC(10), 1, PK, ""]),
+            payCall(linkId, amount),
+          ]
+        );
+
+      /** `error` stops the payment, and the payout before it is undone too. */
+      async function expectRefused(linkId: string, amount: bigint, error: string) {
+        await expect(payoutThenPayment(linkId, amount))
+          .to.be.revertedWithCustomError(proxyAbi, "CallFailed")
+          .withArgs(integrator.interface.encodeErrorResult(error, []));
+        expect(await money()).to.deep.equal([0n, USDC(20)]);
+        expect((await integrator.getLink(linkId)).uses).to.equal(0);
+      }
+
+      it("the cap per sale still holds: 60 USDC is refused, an INR shop's cap is 50", async function () {
+        await expectRefused(ownLink, USDC(60), "ExceedsPerTxCap");
+      });
+
+      it("a frozen shop's link still takes no payment", async function () {
+        await integrator.freezeMerchant(merchant.address);
+        await expectRefused(LINK, USDC(5), "MerchantIsFrozen");
+      });
+
+      it("the daily limit still holds: the shop may sell once a day, and has", async function () {
+        await integrator.setMerchantDailyLimit(shop.target, 1);
+        await expectRefused(ownLink, USDC(5), "DailyLimitReached");
+      });
+
+      it("within the limits both go through", async function () {
+        const payout = await mockDiamond.nextOrderId();
+        await expect(payoutThenPayment(ownLink, USDC(5)))
+          .to.emit(integrator, "WithdrawalFiat")
+          .withArgs(shop.target, payout, INR, USDC(10))
+          .and.to.emit(integrator, "OrderPlaced")
+          .withArgs(payout + 1n, shop.target, USDC(5));
+        expect(await money()).to.deep.equal([0n, USDC(10)]);
+        expect((await integrator.getLink(ownLink)).uses).to.equal(1);
+        expect(await router.orderCustomer(payout + 1n)).to.equal(customer.address);
+      });
     });
   });
 });
