@@ -65,7 +65,7 @@ async function main() {
     "  1. Verify on Etherscan / Sourcify so reviewers can diff source against the merged commit."
   );
   console.log(
-    "  2. File a Whitelist request issue (see docs/WHITELISTING.md). The P2P team will call:"
+    "  2. Send your whitelist request (see docs/WHITELISTING.md). The P2P team will call:"
   );
   console.log(`       registerIntegrator(integrator = ${address},`);
   console.log(`                          proxyImpl  = ${proxyImpl},`);

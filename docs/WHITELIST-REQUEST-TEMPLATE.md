@@ -1,9 +1,6 @@
----
-name: Whitelist request
-about: Request whitelisting of a deployed integrator on the P2P Diamond
-title: "[Whitelist] <Integrator Name> on <network>"
-labels: ["whitelist"]
----
+# Whitelist request
+
+Fill this in and send it to info@p2pkit.com, or post it in your Telegram group if you have one. Title: `[Whitelist] <Integrator Name> on <network>`.
 
 ## Integrator
 
@@ -29,6 +26,7 @@ labels: ["whitelist"]
 ## Operational params
 
 - **Expected `circleId`(s)**:
+- **`usdcThroughIntegrator`**: `true` / `false`
 - **Owner address** (integrator owner):
 - **Maintainer contact** (for incident response):
 

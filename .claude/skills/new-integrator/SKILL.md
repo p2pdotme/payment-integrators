@@ -45,7 +45,7 @@ Ask the user, one question at a time, with sensible defaults. Show the default i
    - `lotpot` — credit/redemption pattern (USDC strands on proxy until upstream call succeeds). Use [LotPotCheckoutIntegrator](../../../contracts/integrators/lotpot/LotPotCheckoutIntegrator.sol) as the reference.
    - `custom` — keep the bare template TODOs intact, let the user fill them in.
 3. **USDC routing** — `usdcThroughIntegrator: true | false`. Default `true` for `example` / `lotpot` flavor, `false` for direct-to-`recipientAddr` flows. Warn the user that this value is pinned at `registerIntegrator` time and cannot be changed without re-registration.
-4. **Maintainer contact** — email or GitHub handle that goes in the docs page and (later) the whitelist request issue. Default to the `dev@p2p.me` alias used elsewhere in the repo.
+4. **Maintainer contact** — email or GitHub handle that goes in the docs page and (later) the whitelist request. Default to the `dev@p2p.me` alias used elsewhere in the repo.
 
 ## Step 3 — Scaffold files
 
@@ -121,6 +121,6 @@ Print a checklist of next steps:
 2. Fill in any TODOs (`grep -rn "TODO" contracts/integrators/<kebab>/ test/<kebab>-integrator.test.ts scripts/deploy-<kebab>.ts docs/integrators/<kebab>.md`).
 3. Run `npx hardhat coverage` to confirm you're over the 90% line / 80% branch gates required by CI.
 4. When ready: commit using conventional-commit style (`feat(integrator): add <DisplayName>`), push, open a PR using the PR template. The security checklist in the PR template is the hard gate — every box must be ticked.
-5. After merge: run `/whitelist-request <deployed-address> <chain>` to file the whitelist issue once you've deployed and verified on Basescan.
+5. After merge: run `/whitelist-request <deployed-address> <chain>` to prepare the whitelist request once you've deployed and verified on Basescan. You send it to info@p2pkit.com, or post it in your Telegram group.
 
 Report a summary of what was created (file paths + line counts) and any warnings raised during the workflow.

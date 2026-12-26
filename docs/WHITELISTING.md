@@ -34,9 +34,9 @@ npx hardhat verify --network base <integrator-address> <constructor args>
 
 The source on Etherscan must match the merged commit. Reviewers will diff the verified source against the commit hash.
 
-### 3. Open a "Whitelist request" issue
+### 3. Send your whitelist request
 
-Use the **"Whitelist request"** issue template. Required fields:
+Email it to info@p2pkit.com, or post it in your Telegram group if you have one. You can fill in [`WHITELIST-REQUEST-TEMPLATE.md`](WHITELIST-REQUEST-TEMPLATE.md). Required fields:
 
 - **Network**: `base` or `baseSepolia`
 - **Integrator address**: `0x...`
@@ -76,8 +76,8 @@ Integrators are immutable. To "upgrade" an integrator:
 
 1. Open a PR with the new version (different filename or new subdirectory if substantive changes).
 2. After merge, deploy the new contract.
-3. Open a whitelist request for the new address.
-4. Optionally, open a separate "deregister request" for the old address — P2P will deregister once you've migrated traffic.
+3. Send a whitelist request for the new address, the same way.
+4. Optionally, send a separate "deregister request" for the old address — P2P will deregister once you've migrated traffic.
 
 Do not attempt to use a proxy pattern to make the integrator upgradeable. The Diamond's CREATE2 auth would still work, but you'd be giving yourself a privileged surface that the security model doesn't account for. Immutability is a deliberate constraint of this repo.
 

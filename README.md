@@ -61,7 +61,7 @@ npx hardhat test
 If you use [Claude Code](https://docs.claude.com/en/docs/claude-code), this repo ships two bundled skills that automate the scaffolding + whitelist flow. They auto-load when you start `claude` inside the repo — no install step.
 
 - **`/new-integrator <name>`** — scaffolds the contract, test file, deploy script, and docs page from the canonical template, following CONTRIBUTING.md conventions. Defaults to convention, soft-warns on deviation, never auto-commits or auto-pushes.
-- **`/whitelist-request <address> <chain>`** — after you've deployed + verified on Basescan, verifies on-chain bytecode parity against the merged commit, renders the [whitelist-request issue template](.github/ISSUE_TEMPLATE/whitelist-request.md), and opens the issue via `gh`.
+- **`/whitelist-request <address> <chain>`** — after you've deployed + verified on Basescan, verifies on-chain bytecode parity against the merged commit, fills in the [whitelist request](docs/WHITELIST-REQUEST-TEMPLATE.md), and gives you the text to send to info@p2pkit.com or post in your Telegram group. It sends nothing itself.
 
 Source: [`.claude/skills/new-integrator/SKILL.md`](.claude/skills/new-integrator/SKILL.md), [`.claude/skills/whitelist-request/SKILL.md`](.claude/skills/whitelist-request/SKILL.md). Both are intentionally manual-invocation only (`disable-model-invocation: true`) so Claude never triggers them without you typing the slash command.
 

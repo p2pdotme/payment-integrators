@@ -17,7 +17,7 @@ For a new integrator, every checkbox below must be ticked before maintainers can
 
 ## Linked issues
 
-<!-- For new integrators: link the "New integrator proposal" issue you opened first. -->
+<!-- If this fixes a reported bug. New integrators: say here that you have already talked to us (info@p2pkit.com or your Telegram group). -->
 
 Closes #
 
@@ -50,9 +50,9 @@ Closes #
 
 ## Whitelisting
 
-<!-- After merge, file a separate "Whitelist request" issue with the deployed address. -->
+<!-- After merge, send your whitelist request with the deployed address to info@p2pkit.com, or post it in your Telegram group. See docs/WHITELISTING.md. -->
 
-- [ ] I will open a Whitelist request after merge (or)
+- [ ] I will send a whitelist request after merge (or)
 - [ ] This PR is not deploying anything
 
 ## Notes for reviewers

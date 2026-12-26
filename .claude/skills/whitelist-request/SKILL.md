@@ -1,21 +1,20 @@
 ---
 name: whitelist-request
-description: File a Whitelist Request GitHub issue for a deployed integrator. Verifies on-chain bytecode matches the merged commit, gathers operational params, renders the .github/ISSUE_TEMPLATE/whitelist-request.md template, and opens the issue via gh. Use after deploying + verifying an integrator on Basescan, when ready to request whitelisting on the P2P Diamond.
+description: Prepare the whitelist request for a deployed integrator. Verifies on-chain bytecode matches the merged commit, gathers operational params, fills in docs/WHITELIST-REQUEST-TEMPLATE.md, and gives the user the text to send to info@p2pkit.com or their Telegram group. Sends and files nothing itself. Use after deploying + verifying an integrator on Basescan, when ready to request whitelisting on the P2P Diamond.
 argument-hint: [address] [chain]
 arguments: [address, chain]
 disable-model-invocation: true
-allowed-tools: Read Glob Grep Bash(git *) Bash(gh *) Bash(cast *) Bash(npx hardhat *) Bash(node *) Bash(jq *)
+allowed-tools: Read Glob Grep Bash(git *) Bash(cast *) Bash(npx hardhat *) Bash(node *) Bash(jq *)
 ---
 
-# File a whitelist request
+# Prepare a whitelist request
 
-File a GitHub issue requesting whitelisting of the deployed integrator at `$address` on chain `$chain`. Follows the [WHITELISTING.md](../../../docs/WHITELISTING.md) flow and uses the [whitelist-request.md](../../../.github/ISSUE_TEMPLATE/whitelist-request.md) issue template.
+Prepare the text that requests whitelisting of the deployed integrator at `$address` on chain `$chain`. The user sends it to info@p2pkit.com, or posts it in their Telegram group. Never send it yourself, and don't open a GitHub issue. Follows the [WHITELISTING.md](../../../docs/WHITELISTING.md) flow and uses the [whitelist request template](../../../docs/WHITELIST-REQUEST-TEMPLATE.md).
 
 ## Step 0 — Preconditions
 
 - Confirm CWD is the `payment-integrators` repo (`package.json` name is `@p2pdotme/payment-integrators`). If not, abort.
-- Confirm `gh` CLI is authed: `gh auth status`. If not, tell the user to run `gh auth login` and stop.
-- Confirm the issue template exists at `.github/ISSUE_TEMPLATE/whitelist-request.md`. If not, abort.
+- Confirm the template exists at `docs/WHITELIST-REQUEST-TEMPLATE.md`. If not, abort.
 
 ## Step 1 — Resolve address + chain
 
@@ -54,7 +53,7 @@ This is the most important step — the entire point of the whitelist preflight 
    - Compare the bytecode-without-the-metadata-suffix on both sides (strip the last 53 bytes), OR
    - Accept that the hash will differ if anything in the compilation inputs (source paths, optimizer settings, compiler patch version) changed, and report this clearly.
 
-   For the whitelist issue, report **both**: the raw on-chain hash AND the artifact's hash. If they match exactly: great. If they only match modulo the metadata suffix: report this as "metadata-stripped match" — the protocol team can decide whether that's acceptable.
+   In the whitelist request, report **both**: the raw on-chain hash AND the artifact's hash. If they match exactly: great. If they only match modulo the metadata suffix: report this as "metadata-stripped match" — the protocol team can decide whether that's acceptable.
 
 4. Resolve the **merged commit SHA** that produced this artifact. The simplest heuristic:
    - Look at `git log --oneline -- contracts/integrators/<dir>/` and pick the most recent commit on `main` that touched the integrator's directory.
@@ -68,7 +67,7 @@ Every integrator deploys its own canonical UserProxy implementation in the const
 cast call <integrator-address> "proxyImpl()(address)" --rpc-url <rpc>
 ```
 
-Record this — it goes in the issue body as the `Pinned proxyImpl` field, and the Diamond stores it as part of the `registerIntegrator` record for the CREATE2-auth path.
+Record this — it goes in the request as the `Pinned proxyImpl` field, and the Diamond stores it as part of the `registerIntegrator` record for the CREATE2-auth path.
 
 ## Step 4 — Gather operational params
 
@@ -78,15 +77,16 @@ Ask the user, one at a time, with sensible defaults:
 2. **Deployer address** [pull from the deployment tx if you can find it; otherwise ask].
 3. **Constructor args** [if the user has the deploy tx hash, decode them via `cast` — otherwise ask].
 4. **Block + tx hash of deployment** [optional but helpful — ask].
-5. **Etherscan / Basescan verification URL** [required; refuse to file the issue without it].
+5. **Etherscan / Basescan verification URL** [required; refuse to finish the request without it].
 6. **Sourcify URL** [optional].
 7. **Expected `circleId`(s)** — one or more numeric IDs. Read [docs/INTEGRATORS.md](../../../docs/INTEGRATORS.md) for context on what a circleId is if the user is unsure.
 8. **Owner address** of the integrator (the address that called `setBaseTxLimit` / `setMaxTxLimit` / etc.) — read via `cast call <addr> "owner()(address)"`.
 9. **Maintainer contact** for incident response — default `dev@p2p.me`.
+10. **`usdcThroughIntegrator`** — `true` or `false`, pinned at registration. It must match what the integrator's `onOrderComplete` expects.
 
-## Step 5 — Render the issue body
+## Step 5 — Write the request
 
-Read `.github/ISSUE_TEMPLATE/whitelist-request.md`, strip the frontmatter (the `--- ... ---` block at the top), and substitute every placeholder. The template's structure must be preserved — reviewers expect the same section headers in the same order.
+Read `docs/WHITELIST-REQUEST-TEMPLATE.md`, leave out its title and the instructions above the first section, and substitute every placeholder. The template's structure must be preserved — reviewers expect the same section headers in the same order.
 
 Fill in the four pre-flight checkboxes with `[x]` only if you can verify them:
 
@@ -95,28 +95,23 @@ Fill in the four pre-flight checkboxes with `[x]` only if you can verify them:
 - `(mainnet only) Sepolia version has been live with successful E2E orders` — only relevant for `base` requests. For `base-sepolia`, change this line to a note instead of a checkbox.
 - `Any upstream allowlists have been set up` — leave `[ ]` and ask the user; this is integrator-specific (e.g. LotPot needs Megapot's `BatchPurchaseFacilitator` allowlist).
 
-Write the rendered body to `/tmp/whitelist-request-<short-sha>-<address-prefix>.md` and let the user inspect it before filing.
+Write the request to `/tmp/whitelist-request-<short-sha>-<address-prefix>.md` and let the user read it.
 
-## Step 6 — File the issue
+## Step 6 — Give the user the text to send
 
-Confirm with the user that the rendered body looks correct, then:
+Confirm with the user that the request looks correct, then show it in full, with the subject:
 
-```bash
-gh issue create \
-  --title "[Whitelist] <Display Name> on <chain>" \
-  --body-file /tmp/whitelist-request-<...>.md \
-  --label whitelist
+```text
+[Whitelist] <Display Name> on <chain>
 ```
 
-Do NOT use `--template whitelist-request.md` — that opens an interactive editor and would discard the rendered body. The `--body-file` path is what we want.
-
-**Do not** auto-assign reviewers or add labels other than `whitelist` — that's the protocol team's call.
+Tell the user to email it to info@p2pkit.com, or to post it in their Telegram group if they have one. Sending it is the user's step. Don't send, post or file anything.
 
 ## Step 7 — Hand off
 
-Return the issue URL. Print next-step guidance:
+Print next-step guidance:
 
-1. Link the issue from the integrator's PR (if not already merged) or from any follow-up PRs.
+1. Send the request. The protocol team starts when it arrives.
 2. The protocol team will verify bytecode independently before submitting the on-chain `registerIntegrator` tx.
 3. Once registered, update `docs/INTEGRATORS.md` with the row (address, source commit, whitelisted-since date, status). This is enforced by reviewer eyes, not CI — see the "How this table is maintained" note in that doc.
 4. For mainnet whitelists, expect a 7-day review window; for Sepolia, same-day is normal.
@@ -128,5 +123,4 @@ Return the issue URL. Print next-step guidance:
 | Bytecode hash mismatch (not even metadata-stripped match) | Stop. The deployment doesn't match any commit in this repo. Ask the user which branch + commit they deployed from. |
 | `cast` not installed | Use the Hardhat fallback in Step 2. Do not silently use a less-rigorous check. |
 | User isn't on `main` and the diff touches the integrator | Refuse to proceed until the integrator's PR is merged. The protocol team will not whitelist code that isn't on main. |
-| `gh` not authed | Print the body to stdout instead, with `gh issue create --title ... --body-file ...` as a copy-paste command the user can run after authing. |
-| Issue template missing | Abort — the repo is in an unexpected state. |
+| Template missing | Abort — the repo is in an unexpected state. |

@@ -12,7 +12,7 @@ Thanks for your interest in adding an integrator to the P2P protocol. This docum
 
 ## Before you start
 
-Open an issue using the **"New integrator proposal"** template so we can sanity-check fit before you spend time. Tell us:
+Email info@p2pkit.com before you write any Solidity, or ask in your Telegram group if you have one, so we can check the fit before you spend time. Tell us:
 
 - What product / business client this integrator serves
 - Why the existing integrators don't fit
@@ -134,7 +134,7 @@ slither contracts/integrators/<your-name>
 Merging puts your code in the repo. To go live on mainnet:
 
 1. Deploy + verify on Etherscan / Sourcify.
-2. Open a **"Whitelist request"** issue with deployed address, bytecode hash, expected `circleId`(s), and verification links.
+2. Send your whitelist request to info@p2pkit.com, or post it in your Telegram group, with deployed address, bytecode hash, expected `circleId`(s), and verification links.
 3. P2P team verifies bytecode matches the merged commit, then submits the whitelist transaction.
 
 See [`docs/WHITELISTING.md`](docs/WHITELISTING.md) for the full flow.
