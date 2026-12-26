@@ -24,7 +24,7 @@ When updating this file:
 - `Source commit` is the short SHA of the commit whose bytecode hash matches the deployed contract.
 - `Status` is one of: `Production`, `Test`, `Deprecated`, `Deregistered`.
 
-If you've added a row, link the whitelist request issue in the PR description so reviewers can match the on-chain action to the docs update.
+If you've added a row, say in the PR description when and where the whitelist request was sent, so reviewers can match the on-chain action to the docs update.
 
 ## Widget compatibility surface
 

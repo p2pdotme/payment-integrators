@@ -13,10 +13,11 @@ Scaffold a new integrator named `$name` under `contracts/integrators/<name>/`. T
 
 ## Step 0 — Preconditions
 
-Run these and abort with a clear message if any fail:
+Run these and abort with a clear message if any fail, except the reminder about the P2P team:
 
 - Confirm CWD is the `payment-integrators` repo: read `package.json` and check `"name": "@p2pdotme/payment-integrators"`. If not, tell the user "this skill only runs inside the payment-integrators repo" and stop.
 - Confirm `git status` is clean OR the only diff is untracked `.claude/`. If there are unstaged changes, ask the user to commit or stash before continuing.
+- Ask whether the user has already told the P2P team about this integrator (info@p2pkit.com, or their Telegram group). If not, remind them to do it before they write Solidity, then continue. See [Before you start](../../../CONTRIBUTING.md#before-you-start).
 - Confirm the canonical template exists at `contracts/templates/MyIntegrator.sol`. If not, the repo is in an unexpected state — abort.
 
 ## Step 1 — Resolve the name
@@ -44,8 +45,8 @@ Ask the user, one question at a time, with sensible defaults. Show the default i
    - `example` — direct fulfillment, no upstream protocol. Use [ExampleIntegrator](../../../contracts/integrators/ExampleIntegrator.sol) as the reference.
    - `lotpot` — credit/redemption pattern (USDC strands on proxy until upstream call succeeds). Use [LotPotCheckoutIntegrator](../../../contracts/integrators/lotpot/LotPotCheckoutIntegrator.sol) as the reference.
    - `custom` — keep the bare template TODOs intact, let the user fill them in.
-3. **USDC routing** — `usdcThroughIntegrator: true | false`. Default `true` for `example` / `lotpot` flavor, `false` for direct-to-`recipientAddr` flows. Warn the user that this value is pinned at `registerIntegrator` time and cannot be changed without re-registration.
-4. **Maintainer contact** — email or GitHub handle that goes in the docs page and (later) the whitelist request issue. Default to the `dev@p2p.me` alias used elsewhere in the repo.
+3. **USDC routing** — `usdcThroughIntegrator: true | false`. Default `true` for `example` flavor, `false` for `lotpot` flavor (USDC goes straight to the user's proxy) and other direct-to-`recipientAddr` flows. Warn the user that this value is pinned at `registerIntegrator` time and cannot be changed without re-registration.
+4. **Maintainer contact** — email or GitHub handle that goes in the docs page and (later) the whitelist request. Default to the `dev@p2p.me` alias used elsewhere in the repo.
 
 ## Step 3 — Scaffold files
 
@@ -121,6 +122,6 @@ Print a checklist of next steps:
 2. Fill in any TODOs (`grep -rn "TODO" contracts/integrators/<kebab>/ test/<kebab>-integrator.test.ts scripts/deploy-<kebab>.ts docs/integrators/<kebab>.md`).
 3. Run `npx hardhat coverage` to confirm you're over the 90% line / 80% branch gates required by CI.
 4. When ready: commit using conventional-commit style (`feat(integrator): add <DisplayName>`), push, open a PR using the PR template. The security checklist in the PR template is the hard gate — every box must be ticked.
-5. After merge: run `/whitelist-request <deployed-address> <chain>` to file the whitelist issue once you've deployed and verified on Basescan.
+5. After merge: run `/whitelist-request <deployed-address> <chain>` to prepare the whitelist request once you've deployed and verified on Basescan. You send it to info@p2pkit.com, or post it in your Telegram group.
 
 Report a summary of what was created (file paths + line counts) and any warnings raised during the workflow.

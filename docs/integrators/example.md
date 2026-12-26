@@ -33,7 +33,7 @@ If your integrator:
 - Needs a custom limit shape (KYC-tier-based, not RP-based)
 - Needs to support a SELL / offramp flow
 
-then look at `LotPotCheckoutIntegrator` or open a "New integrator proposal" issue to discuss the right starting point.
+then look at `LotPotCheckoutIntegrator` or email info@p2pkit.com (or ask in your Telegram group) to discuss the right starting point.
 
 ## Reference business client
 

@@ -1,5 +1,11 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Propose a new integrator
+    url: https://github.com/p2pdotme/payment-integrators/blob/main/CONTRIBUTING.md#before-you-start
+    about: Email info@p2pkit.com before you write any Solidity, or ask in your Telegram group.
+  - name: Request a whitelist
+    url: https://github.com/p2pdotme/payment-integrators/blob/main/docs/WHITELISTING.md
+    about: Send your request to info@p2pkit.com, or post it in your Telegram group.
   - name: Security disclosure
     url: https://github.com/p2pdotme/payment-integrators/blob/main/SECURITY.md
     about: Report a vulnerability privately via email — do not file a public issue.
