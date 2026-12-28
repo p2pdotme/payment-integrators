@@ -230,6 +230,7 @@ describe("Tools for the change from V3 to V4", function () {
     } = await deployTerminal(diamond.target, usdc.target, [v3.target, v2.target]);
     const router = await deployRouter(v4.target, v3Router.target);
     await v4.setTrustedRelayer(router.target);
+    await v4.setDailyLimit(5); // the list is then about shops with more than 5 a day
     const setup = readSetup(
       JSON.stringify({
         chainId: 1337,
@@ -360,10 +361,10 @@ describe("Tools for the change from V3 to V4", function () {
         row("ownLow", 3, 3),
       ]);
       expect(plan.toSet).to.have.deep.members([...keep25, row("ownLow", 3, 3)]);
-      // V4 allows at most 25 now: the Safe has to act first.
+      // V4 allows at most 30 now: the Safe has to act first.
       expect(plan.outOfRange).to.deep.equal([row("thirty", 40, 40)]);
       expect(plan).to.deep.include({ alreadySet: [], otherLimitOnV4: [] });
-      expect(plan).to.include({ limitForAll: 5, lowest: 1, ceiling: 25 });
+      expect(plan).to.include({ limitForAll: 5, lowest: 1, ceiling: 30 });
     });
 
     it("moves the busy shop into the batch once the Safe raised the ceiling", async function () {
@@ -416,15 +417,19 @@ describe("Tools for the change from V3 to V4", function () {
       expect(plan.toSet).to.not.deep.include(row("six", null, 25));
     });
 
-    it("is made for 5 a day, also while V4's limit for everyone is higher or lower", async function () {
-      const normal = (await planNow()).shops;
-      await w.v4.setDailyLimit(25); // perhaps only for the first days
-      expect((await planNow()).shops).to.deep.equal(normal);
+    it("follows the limit V4 gives everyone, up to the start limit of 25", async function () {
+      const normal = (await planNow()).shops; // V4 gives 5 here
       await w.v4.setDailyLimit(4); // now a shop with 5 a day would be held back as well
       const fives = (["five", "cancels", "links", "silent"] as const).map((name) =>
         row(name, null, 25)
       );
       expect((await planNow()).shops).to.have.deep.members([...normal, ...fives]);
+      // With the start limit, only the shops with their own limit are left.
+      await w.v4.setDailyLimit(25);
+      expect((await planNow()).shops).to.have.deep.members([
+        row("thirty", 40, 40),
+        row("ownLow", 3, 3),
+      ]);
     });
 
     it("keeps an own limit of an address that never signed up in the list", async function () {
@@ -817,6 +822,7 @@ describe("Tools for the change from V3 to V4", function () {
         old.map((contract) => contract.address)
       );
       v4 = made.integrator;
+      await v4.setDailyLimit(5);
       setup = { ...w.setup, old, v4: { ...w.setup.v4, integrator: v4.target } };
     });
 
@@ -1082,7 +1088,7 @@ describe("Tools for the change from V3 to V4", function () {
       expect(show(hidden)).to.equal('"a\\u009bb\\u202ec"');
     });
 
-    it("sees a missing or wrong limit, but accepts 25 after a face check", async function () {
+    it("sees a missing or wrong limit, but accepts 30 after a face check", async function () {
       await done();
       await w.v4.setMerchantDailyLimit(address("six"), 0);
       await w.v4.setMerchantDailyLimit(address("ownLow"), 25);
@@ -1208,7 +1214,7 @@ describe("Tools for the change from V3 to V4", function () {
       ]);
       expect(found.LinkRouter).to.have.members([
         `integrator is ${word(w.v3.target)}, expected ${w.v4.target}`,
-        `previousRouter is ${word(w.v2.target)}, expected ${w.v3Router.target}`,
+        `previousRouter is ${word(w.v2.target)}, expected ${w.setup.v4.router}`,
       ]);
     });
 
@@ -1666,7 +1672,7 @@ describe("Tools for the change from V3 to V4", function () {
       expect(file.meta).to.include({
         name: "PayQR V4: daily limits, part 1 of 1",
         description:
-          "Shops that sold more than 5 times in one day get 25. Shops with their own limit on V3 keep that number.",
+          "Shops that sold more often in one day than V4 allows everyone get 25. Shops with their own limit on V3 keep that number.",
         createdFromSafeAddress: w.safe.address,
         checksum: checksumOf(file),
       });

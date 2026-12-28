@@ -353,10 +353,11 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     uint256 internal constant PER_TX_CAP_DEFAULT = MerchantRegistryLib.PER_TX_CAP_DEFAULT; // other markets: 100 USDC
     /// @dev Orders a day for a merchant with no limit of their own. The LIVE number
     ///      is the mutable `dailyLimit` below (setDailyLimit), which starts at this.
-    uint256 internal constant START_DAILY_LIMIT = 5;
-    /// @dev Orders a day once the owner passed the face check (confirmFace). Also
-    ///      the starting maximum of both daily limits (limitBounds, merchantDailyCeiling).
-    uint256 internal constant DAILY_TX_LIMIT = 25;
+    uint256 internal constant START_DAILY_LIMIT = 25;
+    /// @dev Orders a day once the owner passed the optional face check (confirmFace).
+    ///      Also the starting maximum of both daily limits (limitBounds,
+    ///      merchantDailyCeiling).
+    uint256 internal constant DAILY_TX_LIMIT = 30;
     /// @dev DEFAULT settlement lock. The LIVE lock is the mutable `settlementPeriod`
     ///      (super-admin-settable via setSettlementPeriod), optionally overridden
     ///      per-currency via setLockPeriod — so hold times are tunable per country
@@ -561,7 +562,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     mapping(bytes32 => uint256) internal lockPeriodOverride;
 
     /// @notice Live daily order limit of every merchant without a limit of their own
-    ///         (setDailyLimit). Starts at START_DAILY_LIMIT (5).
+    ///         (setDailyLimit). Starts at START_DAILY_LIMIT (25).
     uint256 public dailyLimit;
 
     /// @notice The range the limits must stay within (PR #108 review #4):
@@ -600,10 +601,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     // and one person can hold several. What each one can do:
     //
     //   PAUSER      1  pause new payments for 72 hours, once
-    //   SUPPORT     2  freeze a merchant, revoke a link, clear a link's strikes
+    //   SUPPORT     2  freeze a merchant, clear a link's strikes
     //   MANAGER     4  a merchant's own daily limit, unfreeze a merchant
     //   FINANCE     8  close a stuck fiat withdrawal
-    //   FACE_CHECK 16  move a new merchant from 5 to 25 orders a day, once
+    //   FACE_CHECK 16  raise a merchant to 30 orders a day after the face check, once
     //
     // Off-chain the relayer reads the same jobs (live keys and websites: MANAGER).
     uint8 internal constant PAUSER = 1;
@@ -780,7 +781,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         emit SuperAdminTransferred(address(0), _safe);
         if (_previous.length != 0) MerchantImportLib.setPrevious(previousIntegrators, _previous);
         dailyLimit = START_DAILY_LIMIT;
-        // Starting range: 1-25 orders a day, 1-100 USDC a sale. The Safe widens or
+        // Starting range: 1-30 orders a day, 1-100 USDC a sale. The Safe widens or
         // narrows it any time.
         limitBounds = MerchantTypes.LimitBounds(
             1,
@@ -788,7 +789,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
             1e6,
             uint64(PER_TX_CAP_DEFAULT)
         );
-        merchantDailyCeiling = DAILY_TX_LIMIT; // own limits start under the same 25
+        merchantDailyCeiling = DAILY_TX_LIMIT; // own limits start under the same 30
         settlementPeriod = SETTLEMENT_PERIOD; // live lock starts at the default (10 min)
         // Deploy the canonical UserProxy implementation. Every per-user clone
         // is a `cloneDeterministicWithImmutableArgs` of this address, with
@@ -822,6 +823,19 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         populated. No-op if already registered here, or unknown and not frozen there.
     function importMerchant(address merchant) external returns (bool) {
         return MerchantImportLib.importFrom(merchants, registered, previousIntegrators, merchant);
+    }
+
+    function _requireRegistered(address merchant) private view {
+        if (!registered[merchant]) revert NotRegistered();
+    }
+
+    /// @dev A registered merchant who is not frozen.
+    function _activeMerchant(
+        address merchant
+    ) private view returns (MerchantTypes.Merchant storage m) {
+        _requireRegistered(merchant);
+        m = merchants[merchant];
+        if (m.isFrozen) revert MerchantIsFrozen();
     }
 
     function _ensureMerchant(address merchant) internal {
@@ -891,10 +905,8 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ) external {
         // Not imported here: the app imports a returning merchant on login
         // (importMerchant), before any profile edit is possible.
-        if (!registered[msg.sender]) revert NotRegistered();
+        MerchantTypes.Merchant storage m = _activeMerchant(msg.sender); // frozen: no edit
         _checkLengths(encPayoutId, shopName);
-        MerchantTypes.Merchant storage m = merchants[msg.sender];
-        if (m.isFrozen) revert MerchantIsFrozen(); // a frozen merchant can't edit
         // Empty = keep the current handle (audit 2026-09 I-1). It used to revert,
         // which left a merchant who registered without a payout rail unable to
         // fix a typo in their shop name without also choosing one. A handle,
@@ -1033,9 +1045,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // mark-paid; POS sales never look at it. See PaymentLinksLib.reservePending.
         bool isLinkOrder = proxyOwner != address(0);
 
-        if (!registered[subject]) revert NotRegistered();
-        MerchantTypes.Merchant storage m = merchants[subject];
-        if (m.isFrozen) revert MerchantIsFrozen();
+        MerchantTypes.Merchant storage m = _activeMerchant(subject);
         // Per-tx cap keys off the merchant's REGISTERED currency, NOT the
         // caller-supplied order currency — otherwise an INR merchant (50 USDC
         // cap) could pass currency="BRL" to unlock the 100 USDC default and
@@ -1374,8 +1384,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         return merchantLinkIds[owner].length;
     }
 
-    /// @notice Permanently deactivate a link. Its owner or SUPPORT — deliberately
-    ///         NOT the relayer, which has no authority over link lifecycle.
+    /// @notice Permanently deactivate a link. Its owner or the Safe, no job: a revoked
+    ///         link cannot be brought back (freezeMerchant is the reversible stop).
+    ///         Deliberately NOT the relayer either.
     ///         Works for a link of the previous integrator too: it is copied here as
     ///         revoked, so it can no longer be paid here.
     function revokeLink(bytes32 linkId) external {
@@ -1384,7 +1395,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
             merchantLinkIds,
             previousIntegrators,
             linkId,
-            _has(msg.sender, SUPPORT)
+            msg.sender == superAdmin
         );
     }
 
@@ -2172,9 +2183,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         if (block.timestamp < withdrawalsStoppedUntil) revert WithdrawalsStopped();
         // No import here: a merchant never imported has no balance on this
         // contract, so there is nothing a withdrawal could take.
-        if (!registered[msg.sender]) revert NotRegistered();
-        m = merchants[msg.sender];
-        if (m.isFrozen) revert MerchantIsFrozen();
+        m = _activeMerchant(msg.sender);
         if (amount == 0) revert NothingToWithdraw();
     }
 
@@ -2447,21 +2456,26 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         );
     }
 
-    /// @notice FACE_CHECK: the owner of `merchant` passed the face check, so the
-    ///         merchant goes from the start limit to 25 orders a day.
-    /// @dev Works ONCE per merchant, and only while they have no limit of their own.
-    ///      So this job can neither choose a number nor undo a MANAGER's, not even
-    ///      after a MANAGER cleared it. The 25 stays under `merchantDailyCeiling`
-    ///      like every own limit. A merchant still on a previous version moves here
-    ///      with it; an address that is no merchant at all is refused, so a mistyped
-    ///      one never looks done.
+    /// @notice FACE_CHECK: the owner of `merchant` passed the optional face check,
+    ///         so the merchant gets 30 orders a day.
+    /// @dev Works ONCE per merchant. It never lowers a limit: a merchant who has 30
+    ///      or more keeps it. An own limit under the start limit was put there on
+    ///      purpose by a MANAGER, so the call is refused and can be made later.
+    ///      The 30 stays under `merchantDailyCeiling` like every own limit. A
+    ///      merchant still on a previous version moves here with it; an address that
+    ///      is no merchant at all is refused, so a mistyped one never looks done.
     function confirmFace(address merchant) external onlyRole(FACE_CHECK) {
         _ensureMerchant(merchant);
-        if (!registered[merchant]) revert NotRegistered();
-        if (faceChecked[merchant] || merchantDailyLimit[merchant] != 0) revert LimitAlreadySet();
+        _requireRegistered(merchant);
+        uint256 own = merchantDailyLimit[merchant];
+        if (faceChecked[merchant] || (own != 0 && own < START_DAILY_LIMIT))
+            revert LimitAlreadySet();
         faceChecked[merchant] = true;
-        merchantDailyLimit[merchant] = DAILY_TX_LIMIT;
-        emit MerchantDailyLimitSet(merchant, DAILY_TX_LIMIT);
+        uint256 current = _dailyLimitOf(merchant);
+        if (current < DAILY_TX_LIMIT && current <= merchantDailyCeiling) {
+            merchantDailyLimit[merchant] = DAILY_TX_LIMIT;
+            emit MerchantDailyLimitSet(merchant, DAILY_TX_LIMIT);
+        }
     }
 
     /// @notice Safe only: set the ceiling for merchants' own daily limits. Lowering

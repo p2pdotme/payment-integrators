@@ -13,7 +13,15 @@
  * difference can be what the Safe decided for V4: it is reported, not undone.
  */
 import { ethers } from "ethers";
-import { ask, deployerOf, historyOf, routerOf, type LogSource, type Rpc } from "./chain";
+import {
+  ask,
+  deployerOf,
+  historyOf,
+  routerBefore,
+  routerOf,
+  type LogSource,
+  type Rpc,
+} from "./chain";
 import { registrationProblems } from "./registration";
 import { JOBS, jobNames, whoHasPower } from "./roles";
 import { safeCall, type SafeCall } from "./safeBatch";
@@ -138,9 +146,12 @@ export async function firstBatch(
   const its = await ask(() => r.integrator());
   if (its !== integrator) throw new Error(`The Router ${router} belongs to ${its}`);
   const before = await ask(() => r.previousRouter());
-  const wanted = v3 ? await routerOf(provider, v3) : ethers.ZeroAddress;
+  const v3Router = v3 ? await routerOf(provider, v3) : ethers.ZeroAddress;
+  const wanted = await routerBefore(provider, integrator, v3Router, input, router);
   if (before !== wanted) {
-    throw new Error(`The Router ${router} continues ${before}, but V3 uses ${wanted}`);
+    const why =
+      wanted === v3Router ? `V3 uses ${wanted}` : `it must continue V4's Router ${wanted}`;
+    throw new Error(`The Router ${router} continues ${before}, but ${why}`);
   }
   const relayer = await v4.trustedRelayer();
   if (relayer !== router) {
@@ -308,7 +319,7 @@ async function followV3(
 
   notes.push(
     `Sales per day are NOT copied: V3 allows ${await from.dailyLimit()}, V4 has ` +
-      `${await to.dailyLimit()} and starts low on purpose.`
+      `${await to.dailyLimit()} and has its own start limit.`
   );
 }
 

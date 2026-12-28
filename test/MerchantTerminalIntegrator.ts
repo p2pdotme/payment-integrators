@@ -442,7 +442,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
   it("3c. the Safe can change the daily limit on-chain (no redeploy)", async function () {
     await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop", INR_CODE, SECTOR);
     const diamond = await diamondSigner();
-    expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(5n); // the start limit
+    expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(25n); // the start limit
     // the Safe lowers to 2
     await expect(integrator.connect(owner).setDailyLimit(2))
       .to.emit(integrator, "DailyLimitSet")
@@ -453,9 +453,9 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     await expect(
       integrator.connect(diamond).validateOrder(merchant1.address, UNIT_PRICE, INR)
     ).to.be.revertedWithCustomError(integrator, "DailyLimitReached"); // 3rd blocked at limit 2
-    // the Safe raises it up to the range's max (25 to start)…
-    await integrator.connect(owner).setDailyLimit(25);
-    expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(25n);
+    // the Safe raises it up to the range's max (30 to start)…
+    await integrator.connect(owner).setDailyLimit(30);
+    expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(30n);
     // …and past it once the range is widened (setLimitBounds, no redeploy).
     await expect(integrator.connect(owner).setDailyLimit(1000)).to.be.revertedWithCustomError(
       integrator,
@@ -537,9 +537,9 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     });
 
     it("must stay under the Safe's per-merchant ceiling; lowering it pulls every own limit in at once", async function () {
-      expect(await integrator.merchantDailyCeiling()).to.equal(25n); // starts at DAILY_TX_LIMIT
+      expect(await integrator.merchantDailyCeiling()).to.equal(30n); // starts at DAILY_TX_LIMIT
       await expect(
-        integrator.setMerchantDailyLimit(merchant1.address, 26)
+        integrator.setMerchantDailyLimit(merchant1.address, 31)
       ).to.be.revertedWithCustomError(integrator, "LimitOutOfBounds");
       await expect(integrator.setMerchantDailyCeiling(100))
         .to.emit(integrator, "MerchantDailyCeilingSet")
@@ -557,7 +557,7 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       );
       // …and raising the minimum lifts a too-low one the same way.
       await integrator.setMerchantDailyLimit(merchant2.address, 2);
-      await integrator.setLimitBounds(5, 25, USDC(1), USDC(100));
+      await integrator.setLimitBounds(5, 30, USDC(1), USDC(100));
       expect((await integrator.getDailyTxInfo(merchant2.address))[1]).to.equal(5n);
     });
 
@@ -566,13 +566,13 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
       await integrator.setRoles(attacker.address, JOB.MANAGER);
       await integrator.connect(attacker).setMerchantDailyLimit(merchant1.address, 100);
       expect((await integrator.getDailyTxInfo(merchant1.address))[1]).to.equal(100n);
-      // The global limit, and every other merchant, still stop at maxDaily (25).
+      // The global limit, and every other merchant, still stop at maxDaily (30).
       await expect(integrator.setDailyLimit(100)).to.be.revertedWithCustomError(
         integrator,
         "LimitOutOfBounds"
       );
       expect((await integrator.getDailyTxInfo(merchant2.address))[1]).to.equal(25n);
-      expect((await integrator.limitBounds())[1]).to.equal(25n);
+      expect((await integrator.limitBounds())[1]).to.equal(30n);
     });
 
     it("only the Safe raises or lowers the ceiling; never below minDaily", async function () {
@@ -629,15 +629,15 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     });
   });
 
-  it("4. validateOrder reverts on the 6th transaction in the same day (5/day at the start)", async function () {
+  it("4. validateOrder reverts on the 26th transaction in the same day (25/day at the start)", async function () {
     await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", INR_CODE, SECTOR);
     const diamond = await diamondSigner();
-    // Drive 5 validated orders via the Diamond (cheaper than 5 full placeOrders).
-    for (let i = 0; i < 5; i++) {
+    // Drive 25 validated orders via the Diamond (cheaper than 25 full placeOrders).
+    for (let i = 0; i < 25; i++) {
       await integrator.connect(diamond).validateOrder(merchant1.address, UNIT_PRICE, INR);
     }
-    expect((await integrator.getDailyTxInfo(merchant1.address))[0]).to.equal(5);
-    // 6th reverts
+    expect((await integrator.getDailyTxInfo(merchant1.address))[0]).to.equal(25);
+    // 26th reverts
     await expect(
       integrator.connect(diamond).validateOrder(merchant1.address, UNIT_PRICE, INR)
     ).to.be.revertedWithCustomError(integrator, "DailyLimitReached");

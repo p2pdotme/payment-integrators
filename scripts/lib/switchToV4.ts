@@ -1,7 +1,7 @@
 /**
  * The day we change from V3 to V4: the logic behind four small scripts.
  *
- *   scripts/v4-shop-limits.ts    which shops keep 25 sales a day, or their own number
+ *   scripts/v4-shop-limits.ts    which shops need a limit of their own, and which
  *   scripts/v4-move-shops.ts     copies every shop from the old contracts to V4
  *   scripts/v4-compare.ts        compares every shop on the old contracts with V4
  *   scripts/v4-compare-code.ts   compares the deployed code with this source
@@ -14,7 +14,7 @@
  */
 import { ethers } from "ethers";
 import type { Log, Provider, Signer } from "ethers";
-import { errorText } from "./chain";
+import { errorText, routerToContinue } from "./chain";
 import { batchFile, safeCall } from "./safeBatch";
 
 // ─── The setup file ──────────────────────────────────────────────────────
@@ -581,9 +581,11 @@ export function highestDay(histories: History[], shop: string): number {
 // ─── Daily limits ────────────────────────────────────────────────────────
 
 /** What a new shop starts with on V4. */
-export const START_LIMIT = 5;
+export const START_LIMIT = 25;
 /** What a shop keeps that already sells more than that. */
 export const KEEP_LIMIT = 25;
+/** What the face check gives (the contract's DAILY_TX_LIMIT). */
+export const FACE_LIMIT = 30;
 
 export type LimitRow = {
   merchant: string;
@@ -611,7 +613,7 @@ export type LimitPlan = {
   safe: string;
 };
 
-/** The shops with more than 5 sales on any day, and every shop with its own limit on V3. */
+/** The shops with more sales on a day than V4 allows everyone, and every shop with its own limit on V3. */
 export async function planLimits(net: Net, setup: Setup, histories: History[]): Promise<LimitPlan> {
   const at = { blockTag: net.toBlock };
   const v3 = integratorAt(net, setup.old[0].address);
@@ -635,7 +637,7 @@ export async function planLimits(net: Net, setup: Setup, histories: History[]): 
     ceiling: ethers.toNumber(ceiling),
     safe,
   };
-  // 5, unless the Safe has made V4's limit for everyone even lower.
+  // START_LIMIT, unless the Safe has made V4's limit for everyone even lower.
   const enough = Math.min(START_LIMIT, plan.limitForAll);
 
   // An own limit can be set for an address that never signed up. It is not left out.
@@ -699,7 +701,7 @@ export function limitBatches(setup: Setup, { safe, toSet }: Pick<LimitPlan, "saf
       safe,
       name: `PayQR V4: daily limits, part ${i + 1} of ${parts}`,
       description:
-        `Shops that sold more than ${START_LIMIT} times in one day get ${KEEP_LIMIT}. ` +
+        `Shops that sold more often in one day than V4 allows everyone get ${KEEP_LIMIT}. ` +
         "Shops with their own limit on V3 keep that number.",
       calls: calls.slice(i * size, (i + 1) * size),
     })
@@ -1017,8 +1019,8 @@ export async function compareShops(
     );
     const limit = ethers.toNumber(info.limit);
     const should = wanted.get(merchant) ?? plan.limitForAll;
-    // 25 after a face check on V4 is right as well.
-    if (limit !== should && !(faceChecked && limit === KEEP_LIMIT))
+    // 30 after a face check on V4 is right as well.
+    if (limit !== should && !(faceChecked && limit === FACE_LIMIT && should < FACE_LIMIT))
       differ("daily limit", String(should), String(limit));
     return found;
   });
@@ -1172,6 +1174,19 @@ function shortString(text: string): string {
   return ethers.hexlify(word);
 }
 
+/** The Router that the one in the setup file has to continue: V3's, or a V4 Router before it. */
+async function continued(net: Net, setup: Setup): Promise<string> {
+  const abi = new ethers.Interface(["event TrustedRelayerSet(address indexed relayer)"]);
+  const topic = abi.getEvent("TrustedRelayerSet")!.topicHash;
+  // V4 is newer than every old contract, so none of its events is before V3's first block.
+  const { integrator, router } = setup.v4;
+  const { logs } = await readLogs(net, "V4", integrator, [topic], setup.old[0].fromBlock);
+  const set = logs
+    .map((log) => abi.parseLog(log)!.args.relayer as string)
+    .filter((address) => address !== ethers.ZeroAddress);
+  return routerToContinue(set, setup.previousRouter, router);
+}
+
 /**
  * Compares all of V4's code. `getBuildInfo` is hardhat's artifacts.getBuildInfo.
  * UserProxy is included: V4's constructor creates it, and all money passes through its copies.
@@ -1210,7 +1225,7 @@ export async function compareV4Code(
       address: router,
       expected: {
         integrator,
-        previousRouter: setup.previousRouter,
+        previousRouter: await continued(net, setup),
         // The rest is what customers sign for: this Router, on this chain (EIP-712).
         _name: shortString(domain.name),
         _version: shortString(domain.version),

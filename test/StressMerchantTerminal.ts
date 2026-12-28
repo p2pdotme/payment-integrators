@@ -396,6 +396,7 @@ async function play(seed: number, start: bigint): Promise<Record<string, number>
   const proxyCode = await ethers.provider.getCode(proxyImpl);
   const diamondItself = await actAs(diamond.target);
   await diamond.registerIntegrator(integrator.target, proxyImpl);
+  await (await integrator.setDailyLimit(5)).wait(); // a day fills up in a few sales
   await usdc.mint(diamond.target, MINT);
   await diamond.setSellFee(usd("0.1")); // p2p.me's own fee for a payout: 0.1 and 0.3%
   await diamond.setSellFeeBps(30);
@@ -1271,7 +1272,7 @@ async function play(seed: number, start: bigint): Promise<Record<string, number>
       let want: string | null = null;
       if (by === nobody) want = `MissingRole(${JOB.FACE_CHECK})`;
       else if (!shop) want = "NotRegistered";
-      else if (s.faceDone || s.ownLimit !== 0n) want = "LimitAlreadySet";
+      else if (s.faceDone || (s.ownLimit !== 0n && s.ownLimit < 25n)) want = "LimitAlreadySet";
       await send(
         "confirmFace",
         (gas) => integrator.connect(by).confirmFace(shop ? s.who.address : nobody.address, gas),
@@ -1280,12 +1281,12 @@ async function play(seed: number, start: bigint): Promise<Record<string, number>
       if (want) return true;
       arrive(s);
       s.faceDone = true;
-      s.ownLimit = 25n;
+      if (limitOf(s) < 30n) s.ownLimit = 30n;
       return true;
     }
     if (r < 0.8) {
-      const limit = pick([0n, BigInt(int(1, 4)), BigInt(int(5, 25)), 26n]);
-      const want = limit > 25n ? "LimitOutOfBounds" : null;
+      const limit = pick([0n, BigInt(int(1, 4)), BigInt(int(5, 30)), 31n]);
+      const want = limit > 30n ? "LimitOutOfBounds" : null;
       await send(
         "setMerchantDailyLimit",
         (gas) => integrator.connect(staff).setMerchantDailyLimit(s.who.address, limit, gas),
@@ -1361,7 +1362,7 @@ async function play(seed: number, start: bigint): Promise<Record<string, number>
     const by = pick([l.shop.who, staff, nobody]);
     const call = chance(0.35) ? "revokeLink" : "resetLinkStrikes";
     let want: string | null = null;
-    if (by === nobody) want = "NotLinkOwner";
+    if (by === nobody || (call === "revokeLink" && by === staff)) want = "NotLinkOwner";
     else if (call === "revokeLink" && (l.v4 ?? l.v3!).revoked) want = "LinkNotActive";
     await send(call, (gas) => integrator.connect(by)[call](l.id, gas), want);
     if (want) return true;

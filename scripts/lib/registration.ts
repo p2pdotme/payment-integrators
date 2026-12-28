@@ -33,6 +33,32 @@ export async function registrationProblems(
   return problems;
 }
 
+const COSIGN = new ethers.Interface([
+  "function proposeCoSigned(bytes4 selector, bytes32 paramsHash, uint8)",
+  "function facetAddress(bytes4 selector) view returns (address)",
+]);
+
+/**
+ * Where the Diamond wants two of p2p.me's Safes, the Marketing Safe first proposes a call
+ * and then the Dev Safe sends it. This is the proposal for `data`, the call the Dev Safe
+ * will send. null: the Diamond has no proposals (or cannot be asked).
+ */
+export async function proposalFor(
+  provider: ethers.Provider,
+  diamond: string,
+  data: string
+): Promise<{ words: string; data: string } | null> {
+  const c = new ethers.Contract(diamond, COSIGN, provider);
+  const facet = await ask(() => c.facetAddress(COSIGN.getFunction("proposeCoSigned")!.selector));
+  if (facet === undefined || facet === ethers.ZeroAddress) return null;
+  const selector = data.slice(0, 10);
+  const paramsHash = ethers.keccak256(`0x${data.slice(10)}`);
+  return {
+    words: `proposeCoSigned(${selector}, ${paramsHash}, 2)`,
+    data: COSIGN.encodeFunctionData("proposeCoSigned", [selector, paramsHash, 2]),
+  };
+}
+
 const REGISTRY = new ethers.Interface([
   "function registerIntegrator(address integrator, bool usdcThroughIntegrator, address proxyImpl, bool cancelCallbackEnabled)",
   "function setIntegratorCancelCallback(address integrator, bool enabled)",

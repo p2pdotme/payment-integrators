@@ -13,6 +13,7 @@ import * as path from "path";
 import { ask, errorText, logsProvider, settle } from "../scripts/lib/chain";
 import {
   deployMerchantTerminal,
+  deployReplacementRouter,
   isSameCode,
   v4Sources,
   windowsLineEnds,
@@ -734,7 +735,7 @@ describe("deploying V4 (scripts/lib/deployTerminal.ts)", function () {
     expect(await i.usdc()).to.equal(input.usdc);
     expect(await i.previousIntegrators(0)).to.equal(input.previous[0]);
     expect(await i.previousIntegrators(1)).to.equal(input.previous[1]);
-    expect(await i.dailyLimit()).to.equal(5n);
+    expect(await i.dailyLimit()).to.equal(25n);
     expect(await i.proxyImpl()).to.equal(d.proxyImpl);
     expect(await i.perTxCap(b32("INR"))).to.equal(USDC(50)); // answered by a linked library
     expect(await r.integrator()).to.equal(d.integrator);
@@ -1117,12 +1118,12 @@ describe("the Safe's first batch on V4 (scripts/lib/safeSetup.ts)", function () 
     const start = await state();
     expect(start).to.deep.equal({
       relayer: ethers.ZeroAddress,
-      bounds: [1n, 25n, USDC(1), USDC(100)],
+      bounds: [1n, 30n, USDC(1), USDC(100)],
       hold: 600n,
       inr: [600n, USDC(50)],
       brl: [600n, USDC(100)],
       jobs: [0n, 0n, 0n, 0n],
-      daily: 5n,
+      daily: 25n,
     });
 
     const id = ++lastId;
@@ -1132,12 +1133,12 @@ describe("the Safe's first batch on V4 (scripts/lib/safeSetup.ts)", function () 
     await sign(safe, [owners[0]], file.transactions.map(inApp), id);
     expect(await state()).to.deep.equal({
       relayer: router,
-      bounds: [1n, 25n, USDC(1), USDC(300)],
+      bounds: [1n, 30n, USDC(1), USDC(300)],
       hold: 36n * HOUR,
       inr: [15n * DAY, USDC(100)],
       brl: [36n * HOUR, USDC(300)],
       jobs: [3n, 8n, 5n, 16n],
-      daily: 5n, // V3 has 20: not copied
+      daily: 25n, // V3 has 20: not copied
     });
     for (const c of CURRENCIES.map(b32)) {
       expect(await v4.lockPeriod(c)).to.equal(await v3.lockPeriod(c));
@@ -1147,7 +1148,7 @@ describe("the Safe's first batch on V4 (scripts/lib/safeSetup.ts)", function () 
     const after = await plan();
     expect(after.calls).to.deep.equal([]);
     expect(after.notes).to.deep.equal([
-      "Sales per day are NOT copied: V3 allows 20, V4 has 5 and starts low on purpose.",
+      "Sales per day are NOT copied: V3 allows 20, V4 has 25 and has its own start limit.",
     ]);
   });
 
@@ -1158,7 +1159,7 @@ describe("the Safe's first batch on V4 (scripts/lib/safeSetup.ts)", function () 
     expect(batch.deployer).to.equal(w.deployer.address); // read from the chain
     expect(short(batch.calls)).to.deep.equal([
       ["setTrustedRelayer", w.router],
-      ["setLimitBounds", "1", "25", "1000000", "300000000"],
+      ["setLimitBounds", "1", "30", "1000000", "300000000"],
       ["setSettlementPeriod", "129600"],
       ["setPerTxCap", b32("ARS"), "300000000"],
       ["setPerTxCap", b32("BRL"), "300000000"],
@@ -1173,7 +1174,7 @@ describe("the Safe's first batch on V4 (scripts/lib/safeSetup.ts)", function () 
     expect(batch.calls.map((c) => c.words)).to.deep.equal([
       `Payment links go through the Router ${w.router} (now none)`,
       "The maximum per sale may be 1 USDC to 300 USDC (now 1 USDC to 100 USDC), because V3 has " +
-        "such maximums. The range of sales per day stays 1 to 25",
+        "such maximums. The range of sales per day stays 1 to 30",
       "Money from a sale is held for 36 hours (now 10 minutes)",
       "ARS: at most 300 USDC per sale (now 100 USDC)",
       "BRL: at most 300 USDC per sale (now 100 USDC)",
@@ -1338,7 +1339,7 @@ describe("the Safe's first batch on V4 (scripts/lib/safeSetup.ts)", function () 
   /** All notes when V3 is closed in `where`: one about that, and the usual one. */
   const closedNotes = (where: string) => [
     `V3 is closed for new payments in ${where}: its maximum per sale is below 1 USDC. That is NOT copied.`,
-    "Sales per day are NOT copied: V3 allows 20, V4 has 5 and starts low on purpose.",
+    "Sales per day are NOT copied: V3 allows 20, V4 has 25 and has its own start limit.",
   ];
 
   it("V3 closed before the first batch: V4 gets the hold times and keeps its own maximums", async function () {
@@ -1392,7 +1393,7 @@ describe("the Safe's first batch on V4 (scripts/lib/safeSetup.ts)", function () 
     const first = await w.plan();
     const maximums = short(first.calls).filter(([name]) => /LimitBounds|PerTxCap/.test(name));
     expect(maximums).to.deep.equal([
-      ["setLimitBounds", "1", "25", "1000000", "300000000"], // not down to BRL's
+      ["setLimitBounds", "1", "30", "1000000", "300000000"], // not down to BRL's
       ["setPerTxCap", b32("ARS"), "300000000"],
       ["setPerTxCap", b32("COP"), "1000000"],
       ["setPerTxCap", b32("INR"), "100000000"],
@@ -1477,6 +1478,40 @@ describe("the Safe's first batch on V4 (scripts/lib/safeSetup.ts)", function () 
     await refused([], "must be a list of");
     await refused({ wallet: a, jobs: ["PAUSER"] }, "must be a list of");
     expect(() => readJobs("{ not json", { deployer: a, safe: b })).to.throw("is not valid JSON");
+  });
+
+  it("a Router that replaces V4's own has to continue it, not V3's", async function () {
+    const w = await loadFixture(deployed);
+    const two = w.owners.slice(0, 2);
+    await bySafe(w.safe, two, (await w.plan()).calls);
+
+    // Continues V3's Router: every link made on V4 would be forgotten.
+    const forgetful = await (await deployRouter(w.integrator, w.input.previousRouter)).getAddress();
+    await expect(w.plan(w.people, forgetful)).to.be.rejectedWith(
+      `continues ${w.input.previousRouter}, but it must continue V4's Router ${w.router}`
+    );
+
+    const next = await (await deployRouter(w.integrator, w.router)).getAddress();
+    const batch = await w.plan(w.people, next);
+    expect(short(batch.calls)).to.deep.equal([["setTrustedRelayer", next]]);
+    await bySafe(w.safe, two, batch.calls);
+    expect((await w.plan(w.people, next)).calls).to.deep.equal([]);
+  });
+
+  it("a replacement Router continues V4's own, and a second run finds it again", async function () {
+    const w = await loadFixture(deployed);
+    const signer = await newWallet();
+    const run = () => deployReplacementRouter(signer, { integrator: w.integrator }, quiet);
+    // Before the Safe's first batch there is nothing to replace.
+    await expect(run()).to.be.rejectedWith("has no Router yet");
+    await bySafe(w.safe, w.owners.slice(0, 2), (await w.plan()).calls);
+
+    const d = await run();
+    expect(d.previousRouter).to.equal(w.router);
+    const r: any = await ethers.getContractAt("LinkRouter", d.router);
+    expect(await r.previousRouter()).to.equal(w.router);
+    expect(await r.integrator()).to.equal(w.integrator);
+    expect((await run()).router).to.equal(d.router);
   });
 
   it("refuses a Router that does not fit, and an integrator that is not V4", async function () {
@@ -2011,23 +2046,23 @@ describe("reading a refusal (scripts/lib/fork.ts)", function () {
     const sale = (usdc: number) =>
       shop.userPlaceOrder(d.priceClient, 2, USDC(usdc), b32("INR"), 1, "04" + "ab".repeat(64));
 
-    // At the start of a UTC day: the sixth sale is refused only on the day of the first five.
+    // At the start of a UTC day: the 26th sale is refused only on the day of the first 25.
     await time.increaseTo((BigInt(await time.latest()) / DAY + 1n) * DAY);
     const lines = await linesOf(async () => {
       // The Diamond asks the integrator, so these two come back wrapped by the proxy.
       await refused(() => sale(51), "above the maximum", "ExceedsPerTxCap");
-      for (let n = 0; n < 5; n++) await sale(1);
-      await refused(() => sale(1), "a sixth sale", "DailyLimitReached");
+      for (let n = 0; n < 25; n++) await sale(1);
+      await refused(() => sale(1), "a 26th sale", "DailyLimitReached");
       await refused(() => shop.setRoles(shop.target, 1), "a shop gives out jobs", "OnlySuperAdmin");
     });
     expect(lines.split("\n")).to.deep.equal([
       "  ok  above the maximum: refused (ExceedsPerTxCap)",
-      "  ok  a sixth sale: refused (DailyLimitReached)",
+      "  ok  a 26th sale: refused (DailyLimitReached)",
       "  ok  a shop gives out jobs: refused (OnlySuperAdmin)",
     ]);
     // It stops at another error than the expected one, and when nothing is refused.
-    await expect(refused(() => sale(1), "a sixth sale", "OnlySuperAdmin")).to.be.rejectedWith(
-      "FAILED: a sixth sale: refused (DailyLimitReached)"
+    await expect(refused(() => sale(1), "a 26th sale", "OnlySuperAdmin")).to.be.rejectedWith(
+      "FAILED: a 26th sale: refused (DailyLimitReached)"
     );
     await expect(refused(() => shop.importMerchant(shop.target), "a call")).to.be.rejectedWith(
       "FAILED: a call: it went through"

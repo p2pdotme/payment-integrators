@@ -4,7 +4,7 @@
  *   npx hardhat run scripts/v4-safe-setup.ts --network baseSepolia
  *
  * The batch: the Router, V3's hold times and maximums per sale as they are now, and the
- * jobs of each person. Sales per day are not copied, V4 starts low on purpose. A maximum
+ * jobs of each person. Sales per day are not copied, V4 has its own start limit. A maximum
  * below 1 USDC means that V3 is closed for new payments: it is never copied or compared.
  *
  *   1. Run this. Read the printed calls.

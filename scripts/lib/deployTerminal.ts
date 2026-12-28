@@ -19,12 +19,13 @@ import {
   routerOf,
   settle,
   type LogSource,
+  routerBefore,
 } from "./chain";
 import { checkSafe, TESTNET_CHAIN_IDS, type SafeInfo } from "./superAdmin";
 
 const LIBRARIES = ["PaymentLinksLib", "MerchantRegistryLib", "SettlementLib", "MerchantImportLib"];
 const CONTRACTS = [...LIBRARIES, "MerchantTerminalIntegrator", "TerminalPriceClient", "LinkRouter"];
-const START_DAILY_LIMIT = 5n;
+const START_DAILY_LIMIT = 25n;
 
 export type DeployInput = {
   diamond: string;
@@ -177,6 +178,49 @@ async function checkLineEnds() {
         `clone. Deploy from a new one, made with "git clone -c core.autocrlf=false".`
     );
   }
+}
+
+/**
+ * A new Router for a V4 that already has one. It continues the Router in use, so the links
+ * made on V4 keep their wallets. The Safe sets it afterwards (setTrustedRelayer).
+ */
+export async function deployReplacementRouter(
+  signer: any,
+  input: { integrator: string } & LogSource,
+  log: (line: string) => void = console.log
+): Promise<{ router: string; previousRouter: string; sent: string[] }> {
+  const provider = signer.provider;
+  const { chainId } = await provider.getNetwork();
+  const deployer = ethers.getAddress(await signer.getAddress());
+  if (!LOCAL_CHAIN_IDS.has(chainId)) await checkLineEnds();
+  const integrator = ethers.getAddress(input.integrator);
+  const previousRouter = await routerBefore(provider, integrator, ethers.ZeroAddress, input);
+  if (previousRouter === ethers.ZeroAddress) {
+    throw new Error(
+      `${integrator} has no Router yet: the first one comes from deploy-merchant-terminal.ts`
+    );
+  }
+  // Older Routers of this wallet have other settings, on purpose.
+  const once = await deployOnce(signer, deployer, chainId, true, log);
+  const read = async (address: string) => {
+    const abi = (await artifacts.readArtifact("LinkRouter")).abi;
+    const c: any = new ethers.Contract(address, abi, provider);
+    return [await c.integrator(), await c.previousRouter()].map((a) => ethers.getAddress(a));
+  };
+  const wanted = String([integrator, previousRouter]);
+  const router = await once(
+    "LinkRouter",
+    [integrator, previousRouter],
+    {},
+    async (address) => String(await read(address)) === wanted
+  );
+  await settle(
+    () => read(router),
+    (v) => String(v) === wanted,
+    `the Router must be for ${integrator} and continue ${previousRouter}`,
+    chainId
+  );
+  return { router, previousRouter, sent: once.sent };
 }
 
 /** Everything that can be known to be wrong before any gas is spent. */

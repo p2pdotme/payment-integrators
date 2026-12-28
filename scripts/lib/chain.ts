@@ -285,3 +285,38 @@ export async function routerOf(provider: ethers.Provider, integrator: string): P
   if (!address || codeSize(await provider.getCode(address)) <= 23) return ethers.ZeroAddress;
   return address;
 }
+
+const ROUTER_EVENTS = new ethers.Interface([
+  "event TrustedRelayerSet(address indexed relayer)",
+  "event SuperAdminTransferred(address indexed previous, address indexed next)",
+]);
+
+/**
+ * The Router that a V4 Router has to continue (its `previousRouter`), or V3's Router for
+ * the first one.
+ *
+ * Links made on V4 have their wallet in the V4 Router of that time, and a Router asks
+ * only the one it continues. So a new Router continues the newest V4 Router the Safe has
+ * set. For a `router` that was set before, it is the one set before it.
+ */
+export async function routerBefore(
+  provider: ethers.Provider,
+  integrator: string,
+  v3Router: string,
+  source: LogSource,
+  router?: string
+): Promise<string> {
+  const names = ["TrustedRelayerSet"];
+  const { events } = await historyOf(provider, integrator, ROUTER_EVENTS, names, source);
+  const set = events
+    .filter((e) => e.name === "TrustedRelayerSet" && e.args.relayer !== ethers.ZeroAddress)
+    .map((e) => e.args.relayer as string);
+  return routerToContinue(set, v3Router, router);
+}
+
+/** routerBefore's rule, for every Router the integrator has ever had set, oldest first. */
+export function routerToContinue(set: string[], v3Router: string, router?: string): string {
+  const routers = [...new Set(set)]; // in the order of their first use
+  const at = router === undefined ? -1 : routers.indexOf(ethers.getAddress(router));
+  return (at === -1 ? routers[routers.length - 1] : routers[at - 1]) ?? v3Router;
+}

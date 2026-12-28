@@ -1,9 +1,9 @@
 /**
- * Which shops need their own limit on V4, where all others start with 5 sales a day? Read only.
+ * Which shops need their own limit on V4, where all others start with 25 sales a day? Read only.
  *
  *   SETUP=v4-setup.json npx hardhat run scripts/v4-shop-limits.ts --network base
  *
- * It reads every order of all old contracts and lists each shop that had more than 5 sales on
+ * It reads every order of all old contracts and lists each shop that had more than 25 sales on
  * any UTC day (all versions added together): it keeps 25. And each shop with its own limit on
  * V3: it keeps that number. This can be done before p2p.me registers V4.
  *

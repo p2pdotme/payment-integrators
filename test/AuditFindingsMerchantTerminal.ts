@@ -164,15 +164,14 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
   });
 
   // ─── L-1 ──────────────────────────────────────────────────────────
-  it("L-1: SUPPORT can revoke a link; every other job cannot", async function () {
+  it("L-1: the Safe can revoke a link; no job can", async function () {
     await integrator.connect(merchant).createLink(SALT, 0, INR, 0, 0, CONFIG);
-    await integrator.connect(owner).setRoles(other.address, JOB.ALL & ~JOB.SUPPORT);
+    await integrator.connect(owner).setRoles(other.address, JOB.ALL);
     await expect(integrator.connect(other).revokeLink(LINK)).to.be.revertedWithCustomError(
       integrator,
       "NotLinkOwner"
     );
-    await integrator.connect(owner).setRoles(manager.address, JOB.SUPPORT);
-    await expect(integrator.connect(manager).revokeLink(LINK)).to.emit(integrator, "LinkRevoked");
+    await expect(integrator.connect(owner).revokeLink(LINK)).to.emit(integrator, "LinkRevoked");
   });
 
   // ─── L-2 ──────────────────────────────────────────────────────────
@@ -356,15 +355,15 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
   // ─── PR #108 review, blocker #4 — a range around the limits ──────
   // The limits for everybody (sales a day, USDC a sale) stay inside a [min, max]
   // range. In V4 the range AND the limits for everybody are the Safe's; a MANAGER
-  // sets only one shop's own daily limit. Starting range 1-25 a day, 1-100 USDC.
+  // sets only one shop's own daily limit. Starting range 1-30 a day, 1-100 USDC.
   describe("review #4: limit range (min/max), set by the Safe", function () {
     beforeEach(async function () {
       await integrator.connect(owner).setRoles(manager.address, JOB.ALL);
     });
 
-    it("starts at 1-25 orders a day and 1-100 USDC a sale", async function () {
+    it("starts at 1-30 orders a day and 1-100 USDC a sale", async function () {
       const [minD, maxD, minC, maxC] = await integrator.limitBounds();
-      expect([minD, maxD, minC, maxC]).to.deep.equal([1n, 25n, USDC(1), USDC(100)]);
+      expect([minD, maxD, minC, maxC]).to.deep.equal([1n, 30n, USDC(1), USDC(100)]);
     });
 
     it("the limits move inside the range, never outside it, not even for the Safe", async function () {
@@ -372,7 +371,7 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
       await integrator.setDailyLimit(25); // = max: fine
       await integrator.setPerTxCap(INR, USDC(100)); // = max: fine
       await integrator.setPerTxCap(INR, USDC(1)); // = min: fine
-      for (const bad of [0, 26, 1000])
+      for (const bad of [0, 31, 1000])
         await expect(integrator.setDailyLimit(bad)).to.be.revertedWithCustomError(
           integrator,
           "LimitOutOfBounds"
@@ -398,7 +397,7 @@ describe("Audit 2026-09 regressions — merchant terminal", function () {
         ])
           await expect(call).to.be.revertedWithCustomError(integrator, "OnlySuperAdmin");
       }
-      expect(await integrator.limitBounds()).to.deep.equal([1n, 25n, USDC(1), USDC(100)]);
+      expect(await integrator.limitBounds()).to.deep.equal([1n, 30n, USDC(1), USDC(100)]);
       expect(await integrator.dailyLimit()).to.equal(25n);
     });
 

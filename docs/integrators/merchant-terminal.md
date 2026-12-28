@@ -55,12 +55,12 @@ Everybody else gets single jobs from the Safe. A job is a switch, not a level: n
 | Job        | Bit | Allows                                                  |
 | ---------- | --- | ------------------------------------------------------- |
 | PAUSER     | 1   | pause new payments, once                                |
-| SUPPORT    | 2   | freeze a shop, revoke a link, clear a link's strikes    |
+| SUPPORT    | 2   | freeze a shop, clear a link's strikes                   |
 | MANAGER    | 4   | unfreeze a shop, set one shop's daily limit             |
 | FINANCE    | 8   | close a stuck fiat withdrawal                           |
-| FACE_CHECK | 16  | move a new shop from 5 to 25 sales a day, once per shop |
+| FACE_CHECK | 16  | raise a shop to 30 sales a day after its face check, once per shop |
 
-`setRoles(who, roles)` replaces all jobs of that wallet. To add one, read `rolesOf` first and send the full sum. 0 takes all jobs away. The Safe passes every job check without holding a job. A missing job reverts with `MissingRole(bit)`, a Safe-only action with `OnlySuperAdmin()`. Only `revokeLink` and `resetLinkStrikes` revert with `NotLinkOwner()`, because the link's owner can call them too.
+`setRoles(who, roles)` replaces all jobs of that wallet. To add one, read `rolesOf` first and send the full sum. 0 takes all jobs away. The Safe passes every job check without holding a job. A missing job reverts with `MissingRole(bit)`, a Safe-only action with `OnlySuperAdmin()`. Only `revokeLink` (the link's owner or the Safe) and `resetLinkStrikes` revert with `NotLinkOwner()`, because the link's owner can call them too.
 
 | Action                                        | Function                                                                                  | Who                         |
 | --------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------- |
@@ -80,7 +80,8 @@ Everybody else gets single jobs from the Safe. A job is a switch, not a level: n
 | Move the balance of a shop frozen for 90 days | `adminEscheat`                                                                            | Safe                        |
 | Pause new payments                            | `pause`                                                                                   | PAUSER                      |
 | Freeze a shop                                 | `freezeMerchant`                                                                          | SUPPORT                     |
-| Revoke a link, clear its strikes              | `revokeLink`, `resetLinkStrikes`                                                          | SUPPORT or the link's owner |
+| Revoke a link (final)                         | `revokeLink`                                                                              | the link's owner or the Safe |
+| Clear a link's strikes                        | `resetLinkStrikes`                                                                        | SUPPORT or the link's owner |
 | Unfreeze a shop                               | `unfreezeMerchant`                                                                        | MANAGER                     |
 | Set one shop's daily limit                    | `setMerchantDailyLimit`                                                                   | MANAGER                     |
 | Confirm a face check                          | `confirmFace`                                                                             | FACE_CHECK                  |
@@ -140,22 +141,22 @@ They are checked in `validateOrder`, for counter orders and link orders.
 | Limit                                                       | At the start                                   | Who changes it                                                                  |
 | ----------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------- |
 | Sales a day for a shop without its own limit (`dailyLimit`) | 5                                              | Safe, `setDailyLimit`, inside the range                                         |
-| After the face check                                        | 25, stored as the shop's own limit             | FACE_CHECK, `confirmFace`: once per shop, and only if the shop has no own limit |
+| After the optional face check                               | 30, stored as the shop's own limit             | FACE_CHECK, `confirmFace`: once per shop, never lowers a limit |
 | A shop's own limit (`merchantDailyLimit`)                   | none                                           | MANAGER, `setMerchantDailyLimit`, up to the ceiling. 0 clears it                |
 | Ceiling for own limits (`merchantDailyCeiling`)             | 25                                             | Safe, `setMerchantDailyCeiling`                                                 |
 | Cap per sale (`perTxCap(currency)`)                         | 50 USDC for INR shops, 100 USDC for all others | Safe, `setPerTxCap`, inside the range. 0 goes back to the start value           |
-| Range (`limitBounds`)                                       | 1 to 25 sales a day, 1 to 100 USDC a sale      | Safe, `setLimitBounds`                                                          |
+| Range (`limitBounds`)                                       | 1 to 30 sales a day, 1 to 100 USDC a sale      | Safe, `setLimitBounds`                                                          |
 
 - The face check itself happens outside the contract. `confirmFace` only records the result. It refuses an address that is not a shop (`NotRegistered`), and it moves a shop that is still on an earlier version.
 - A day is a UTC day. `getDailyTxInfo(merchant)` gives today's counted sales and the limit that applies. Reserved link orders are not in that number.
 - The cap follows the currency the shop registered with, not the currency of the sale. `setPerTxCap` and `setLockPeriod` accept only a code in capital letters (`InvalidCurrency`), because a typing mistake would set a value that no shop ever uses.
-- Lowering the range works at once for `dailyLimit` and the caps. A shop's own limit, also the 25 from a face check, is held down only by the ceiling (`setMerchantDailyCeiling`), also at once. To lower the limit of every shop, change both.
+- Lowering the range works at once for `dailyLimit` and the caps. A shop's own limit, also the 30 from a face check, is held down only by the ceiling (`setMerchantDailyCeiling`), also at once. To lower the limit of every shop, change both.
 - The range cannot start above the ceiling for own limits. To raise the minimum above it, raise the ceiling first.
 - A counter sale counts when it is placed. A link order only reserves a place when it is placed, and counts when it is marked paid. A new link order needs `counted + reserved < limit`. A counter sale looks only at counted sales, so unpaid link orders never block the till.
 - "I have paid" is never refused because of the limit. A day can therefore end above the limit, by the link orders that were already open.
 - A cancel on the same day gives the place back.
 - If a MANAGER clears the limit of a shop that passed the face check, the shop is back on `dailyLimit`. `confirmFace` does not work a second time, so the MANAGER sets a number instead.
-- `confirmFace` always writes 25. If the Safe ever sets `dailyLimit` above 25, a face check would lower that shop's limit.
+- `confirmFace` never lowers a limit: a shop that has 30 or more keeps it. If a MANAGER gave a shop fewer than 25, the call reverts (`LimitAlreadySet`) until the MANAGER clears that limit. If the Safe has put the ceiling below 30, the shop gets at most the ceiling.
 
 ## Fee
 
@@ -222,7 +223,7 @@ Known limits:
 They do not register again, and `registerMerchant` refuses them (`AlreadyRegistered`). The record is copied on first use: `userPlaceOrder`, `createLink`, a face check, or the first payment on one of their links. Anyone can also call `importMerchant(merchant)`. `updateProfile` does not copy the record, so call `importMerchant` before it.
 
 - Copied: name, currency, encrypted payout handle, business sector, frozen flag.
-- Not copied: balances, the day's count, the shop's own limit, open withdrawals. A shop that moves starts with the general limit of 5 sales a day, like a new one.
+- Not copied: balances, the day's count, the shop's own limit, open withdrawals. A shop that moves starts with the general limit of 25 sales a day, like a new one.
 - Up to five earlier integrators are searched, newest first. The list is fixed in the constructor.
 - A shop arrives frozen if the contract its record comes from has it frozen, or any newer one. Staff may have frozen it on V3 while its record was still on V2. A freeze on an older contract than that does not count, because the newer one has lifted it. An address that is registered nowhere, but was frozen on an earlier contract, is frozen when it signs up here.
 - Small letters in a currency code become capitals. A shop whose code has other characters registers again. A frozen shop is always copied.
@@ -402,7 +403,7 @@ The constructors need this order:
 4. `LinkRouter(integrator, previousRouter)`. `previousRouter` is V3's Router, or zero if there is none.
 5. `TerminalPriceClient()`.
 6. The Safe's first batch, see the table. It comes before the registration: until the hold is set, the money of a new sale would be free after 10 minutes, and a hold that is set later does not lock it again.
-7. p2p.me registers the integrator on the Diamond, with `proxyImpl`, `usdcThroughIntegrator = false` and the cancel callback switched on. Read it back with `getIntegratorConfig` before the first payment. With `usdcThroughIntegrator = true` the USDC would arrive on the integrator without being credited to a shop, and `skimExcess` would take it.
+7. p2p.me registers the integrator on the Diamond. It takes two of their Safes, in this order: the Marketing Safe proposes the call (`proposeCoSigned(selector, paramsHash, 2)`, where `selector` is that of `registerIntegrator` and `paramsHash` the keccak256 of its ABI-encoded arguments), then the Dev Safe sends `registerIntegrator` itself. `scripts/deploy-merchant-terminal.ts` prints both. It is registered with `proxyImpl`, `usdcThroughIntegrator = false` and the cancel callback switched on. Read it back with `getIntegratorConfig` before the first payment. With `usdcThroughIntegrator = true` the USDC would arrive on the integrator without being credited to a shop, and `skimExcess` would take it.
 
 What the Safe sets in its first batch:
 
@@ -413,9 +414,9 @@ What the Safe sets in its first batch:
 | `setPerTxCap`                          | Only where another cap than 50 (INR) or 100 USDC is wanted. Above 100 USDC needs `setLimitBounds` first                                                  |
 | `setRoles`                             | Nobody has a job at the start                                                                                                                            |
 
-Do not change or clear the Router while link orders are open. "I have paid", a cancel, and a customer's dispute or appeal work only through the Router that placed the order, and only while it is set here. Switch link orders off first (`setLinkOrdersEnabled(false)`), then wait until no link order is open and no dispute about one is running. The new Router needs the old one as its `previousRouter`. Without that, no link has a wallet any more, so none can be paid.
+Do not change or clear the Router while link orders are open. "I have paid", a cancel, and a customer's dispute or appeal work only through the Router that placed the order, and only while it is set here. Switch link orders off first (`setLinkOrdersEnabled(false)`), then wait until no link order is open and no dispute about one is running. The new Router needs the one in use as its `previousRouter`, not V3's. Without that, links made since lose their wallet and cannot be paid. `scripts/deploy-link-router.ts` deploys it that way, and `scripts/v4-safe-setup.ts` refuses any other.
 
-Shops' own daily limits from V3 are not copied. A MANAGER can set them here before the shops move. A limit above 25 needs `setMerchantDailyCeiling` first. A shop that made more than 5 sales on one day needs a limit of its own as well: `scripts/v4-shop-limits.ts` lists these shops and writes the batches for the Safe. The fee needs no setting.
+Shops' own daily limits from V3 are not copied. A MANAGER can set them here before the shops move. A limit above 25 needs `setMerchantDailyCeiling` first. `scripts/v4-shop-limits.ts` lists the shops with a limit of their own on V3 and writes the batches for the Safe. The fee needs no setting.
 
 After that the relayer and the apps get the new addresses, and the service that pays the gas of the link wallets must allow the new Router.
 
@@ -432,7 +433,7 @@ The Diamond is not in this repository. This contract relies on the following.
 - **Cancel callback.** It is off by default and is switched on per integrator. Without it, link uses and day places do not come back after a cancel, and `OrderCancelled` is not emitted. `releaseLinkClaim` still works.
 - **Failed callbacks.** The Diamond finishes an order even if our callback fails. A sale that was not credited because of that is recovered with `sweepStrandedBuy`.
 - **Sell orders.** The Diamond sends no callback for them, so fiat withdrawals are closed by the calls listed under Recovery.
-- **A cancelled sale is not final.** p2p.me can reopen and complete it, with no time limit. If that happens after the link got its use back (a cancel before "I have paid", or `releaseLinkClaim`), the shop is credited, but the link counts one use fewer. A single-use link could then take one more payment. SUPPORT can revoke the link, and the shop makes a new one.
+- **A cancelled sale is not final.** p2p.me can reopen and complete it, with no time limit. If that happens after the link got its use back (a cancel before "I have paid", or `releaseLinkClaim`), the shop is credited, but the link counts one use fewer. A single-use link could then take one more payment. The shop can revoke the link and make a new one, and SUPPORT can freeze the shop meanwhile.
 - **Disputes.** A dispute that nobody settles keeps holding the link's use. The shop can revoke the link.
 - **Blacklist.** Every sale is checked against p2p.me's blacklist (`UserBlacklisted`). If the Diamond has none, the check is skipped. If one is set but does not answer, sales stop. A counter sale asks about the shop's wallet. A link sale asks about the wallet and about the shop's proxy on this contract. So only a ban of the wallet, or a freeze here, stops both. A freeze also stops withdrawals, a ban does not. A shop has another proxy on each version, so `scripts/v4-compare.ts` lists shops whose proxy is banned on an earlier version and that are neither banned nor frozen here.
 - **Sell fee.** The Diamond reports amount plus fee for a sell order. If that number is missing or below the amount, payout delivery is refused (`OfframpFeeNotReady`).

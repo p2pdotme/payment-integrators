@@ -82,7 +82,7 @@ async function main() {
     const same = async (name: string) => (await i[name](code)) === (await v3[name](code));
     check((await same("lockPeriod")) && (await same("perTxCap")), `${c}: same hold and maximum`);
   }
-  check((await i.dailyLimit()) === 5n, "sales per day start at 5, whatever V3 has");
+  check((await i.dailyLimit()) === 25n, "sales per day start at 25, whatever V3 has");
   check((await plan()).calls.length === 0, "a second plan finds nothing to do");
   console.log(`\n${checksPassed()} checks passed`);
 }

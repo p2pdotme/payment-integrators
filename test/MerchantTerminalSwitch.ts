@@ -93,6 +93,7 @@ describe("Merchant terminal: links, and the change from V3 to V4", function () {
     await w.diamond.registerIntegrator(v4.target, await v4.proxyImpl());
     const v4Router = await deployRouter(v4.target, w.v3Router.target);
     await v4.setTrustedRelayer(v4Router.target);
+    await v4.setDailyLimit(5); // so that a day is full after a few sales
     await v4.setRoles(support.address, JOB.SUPPORT);
     await v4.setRoles(manager.address, JOB.MANAGER);
     await v4.setRoles(finance.address, JOB.FINANCE);
@@ -899,9 +900,9 @@ describe("Merchant terminal: links, and the change from V3 to V4", function () {
     });
 
     describe("revokeLink and resetLinkStrikes on a link that was not copied yet", function () {
-      it("revoke by the owner, SUPPORT or the Safe: copied here as revoked, V3 stays as it was", async function () {
+      it("revoke by the owner or the Safe: copied here as revoked, V3 stays as it was", async function () {
         const ids: string[] = [];
-        for (const who of [shop, support, safe]) {
+        for (const who of [shop, safe]) {
           const id = await oldLink();
           ids.push(id);
           const tx = await v4.connect(who).revokeLink(id);
@@ -952,7 +953,17 @@ describe("Merchant terminal: links, and the change from V3 to V4", function () {
 
       it("a stranger, the link's own wallet, V3's admin and every other job get NotLinkOwner, and copy nothing", async function () {
         const id = await oldLink();
-        for (const who of [stranger, wallet, v3Admin, manager, finance, faceDesk, pauser]) {
+        for (const who of [
+          stranger,
+          wallet,
+          v3Admin,
+          manager,
+          finance,
+          faceDesk,
+          pauser,
+          support,
+        ]) {
+          if (who === support) continue; // it may reset strikes, not revoke: below
           await expect(v4.connect(who).revokeLink(id)).to.be.revertedWithCustomError(
             v4,
             "NotLinkOwner"
@@ -1383,7 +1394,7 @@ describe("Merchant terminal: links, and the change from V3 to V4", function () {
         .to.emit(v4, "MerchantImported")
         .withArgs(shop2.address, v3.target, false);
       expect(await v4.registered(shop2.address)).to.equal(true);
-      expect([...(await v4.getDailyTxInfo(shop2.address))]).to.deep.equal([0n, 25n]);
+      expect([...(await v4.getDailyTxInfo(shop2.address))]).to.deep.equal([0n, 30n]);
 
       // ── The next day ── both counts start again, each with its own limit.
       await time.increase(86400);

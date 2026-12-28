@@ -331,6 +331,13 @@ const supportOrLinkOwner = (rest: Rest): Rule => ({
   refusal: () => ["NotLinkOwner"],
   ...rest,
 });
+/** The Safe or the link's own merchant. No job. */
+const safeOrLinkOwner = (rest: Rest): Rule => ({
+  kind: "job",
+  may: ["safe", "shop"],
+  refusal: () => ["NotLinkOwner"],
+  ...rest,
+});
 const safeOnly = (rest: Rest): Rule => ({
   kind: "safe",
   may: ["safe"],
@@ -411,7 +418,7 @@ const RULES: Record<string, Rule> = {
     args: ({ w }) => [w.shop.address],
     emits: ({ w }) => ["MerchantFrozen", w.shop.address],
   }),
-  revokeLink: supportOrLinkOwner({
+  revokeLink: safeOrLinkOwner({
     args: ({ w }) => [w.link],
     emits: (c) => ["LinkRevoked", c.w.link, c.me],
   }),
@@ -431,7 +438,7 @@ const RULES: Record<string, Rule> = {
   }),
   confirmFace: job(JOB.FACE_CHECK, {
     args: ({ w }) => [w.shop.address],
-    emits: ({ w }) => ["MerchantDailyLimitSet", w.shop.address, 25],
+    emits: ({ w }) => ["MerchantDailyLimitSet", w.shop.address, 30],
   }),
   adminAbortWithdrawal: job(JOB.FINANCE, {
     given: frozenCashOut,
@@ -746,15 +753,15 @@ describe("Merchant terminal V4: who may do what", function () {
       expect(await integrator.rolesOf(safe.target)).to.equal(0); // it needs no job
     });
 
-    it("starts with 5 sales a day, room up to 25, 1 to 100 USDC a sale, no fee, nothing stopped", async function () {
+    it("starts with 25 sales a day, room up to 30, 1 to 100 USDC a sale, no fee, nothing stopped", async function () {
       const { create, wallet, usdc, p2p } = await loadFixture(parts);
       const integrator = await create();
       expect(await integrator.diamond()).to.equal(p2p.target);
       expect(await integrator.usdc()).to.equal(usdc.target);
-      expect(await integrator.dailyLimit()).to.equal(5);
-      expect(await integrator.merchantDailyCeiling()).to.equal(25);
-      expect(await integrator.getDailyTxInfo(wallet.address)).to.deep.equal([0n, 5n]);
-      expect(await integrator.limitBounds()).to.deep.equal([1n, 25n, USDC(1), USDC(100)]);
+      expect(await integrator.dailyLimit()).to.equal(25);
+      expect(await integrator.merchantDailyCeiling()).to.equal(30);
+      expect(await integrator.getDailyTxInfo(wallet.address)).to.deep.equal([0n, 25n]);
+      expect(await integrator.limitBounds()).to.deep.equal([1n, 30n, USDC(1), USDC(100)]);
       expect(await integrator.perTxCap(INR)).to.equal(USDC(50));
       expect(await integrator.perTxCap(BRL)).to.equal(USDC(100));
       expect(await integrator.feeBps(wallet.address)).to.equal(0);
@@ -923,7 +930,7 @@ describe("Merchant terminal V4: who may do what", function () {
         .to.emit(w.integrator, "RolesSet")
         .withArgs(w.support.address, 0);
       await expectRefused(w, as.freezeMerchant(w.otherShop.address), ["MissingRole", JOB.SUPPORT]);
-      await expectRefused(w, as.revokeLink(w.link), ["NotLinkOwner"]);
+      await expectRefused(w, as.resetLinkStrikes(w.link), ["NotLinkOwner"]);
     });
 
     it("nobody with a job can give one, not to a friend and not to themselves", async function () {
@@ -1458,22 +1465,24 @@ describe("Merchant terminal V4: who may do what", function () {
     const limitOf = async (w: World, shop: any) =>
       (await w.integrator.getDailyTxInfo(shop.address)).limit;
 
-    it("a new shop makes 5 sales a day; the 6th has to wait for the next day", async function () {
+    it("a new shop makes 25 sales a day; the 26th has to wait for the next day", async function () {
       const w = await withNewShop();
-      await expectSalesLeft(w, w.newShop, 5);
-      expect(await w.integrator.getDailyTxInfo(w.newShop.address)).to.deep.equal([5n, 5n]);
+      await expectSalesLeft(w, w.newShop, 25);
+      expect(await w.integrator.getDailyTxInfo(w.newShop.address)).to.deep.equal([25n, 25n]);
       await nextDay();
-      await expectSalesLeft(w, w.newShop, 5);
+      await expectSalesLeft(w, w.newShop, 25);
     });
 
     it("the 5 count for link payments as well", async function () {
       const w = await withNewShop();
+      await w.integrator.setDailyLimit(5);
       for (let i = 0; i < 5; i++) await payLink(w, USDC(1));
       await expectRefused(w, payLink(w, USDC(1)), wrapped(w.integrator, "DailyLimitReached"));
     });
 
     it("link orders that wait take the places of their own shop only", async function () {
       const w = await withNewShop();
+      await w.integrator.setDailyLimit(5);
       await w.integrator.connect(w.newShop).createLink(1, 0, INR, 0, 0, "0x");
       const other = { ...w, link: linkIdOf(w.newShop.address, 1) };
       for (let i = 0; i < 5; i++) await payLink(w, USDC(1)); // the first shop's day is full
@@ -1481,16 +1490,15 @@ describe("Merchant terminal V4: who may do what", function () {
       await expectRefused(w, payLink(other, USDC(1)), wrapped(w.integrator, "DailyLimitReached"));
     });
 
-    it("the face check makes it 25, at once and for that shop only", async function () {
+    it("the face check makes it 30, at once and for that shop only", async function () {
       const w = await withNewShop();
-      await expectSalesLeft(w, w.newShop, 5);
       await expect(w.integrator.connect(w.faceCheck).confirmFace(w.newShop.address))
         .to.emit(w.integrator, "MerchantDailyLimitSet")
-        .withArgs(w.newShop.address, 25);
+        .withArgs(w.newShop.address, 30);
       expect(await w.integrator.faceChecked(w.newShop.address)).to.equal(true);
-      expect(await w.integrator.merchantDailyLimit(w.newShop.address)).to.equal(25);
-      await expectSalesLeft(w, w.newShop, 20); // 25 in total today
-      expect(await limitOf(w, w.shop)).to.equal(5);
+      expect(await w.integrator.merchantDailyLimit(w.newShop.address)).to.equal(30);
+      await expectSalesLeft(w, w.newShop, 30);
+      expect(await limitOf(w, w.shop)).to.equal(25);
       expect(await w.integrator.faceChecked(w.shop.address)).to.equal(false);
     });
 
@@ -1508,7 +1516,7 @@ describe("Merchant terminal V4: who may do what", function () {
       }
     });
 
-    it("leaves a shop alone that has a limit of its own", async function () {
+    it("leaves a shop alone that a MANAGER held below the start limit", async function () {
       const w = await withNewShop();
       const shop = w.newShop.address;
       await w.integrator.connect(w.manager).setMerchantDailyLimit(shop, 3);
@@ -1519,6 +1527,37 @@ describe("Merchant terminal V4: who may do what", function () {
       // The one confirmation is not used up: it works once the own limit is gone.
       await w.integrator.connect(w.manager).setMerchantDailyLimit(shop, 0);
       await confirm();
+      expect(await limitOf(w, w.newShop)).to.equal(30);
+    });
+
+    it("raises a shop whose own limit is the start limit", async function () {
+      const w = await withNewShop();
+      const shop = w.newShop.address;
+      await w.integrator.connect(w.manager).setMerchantDailyLimit(shop, 25);
+      await w.integrator.connect(w.faceCheck).confirmFace(shop);
+      expect(await limitOf(w, w.newShop)).to.equal(30);
+    });
+
+    it("never lowers a limit a shop already has", async function () {
+      const w = await withNewShop();
+      const shop = w.newShop.address;
+      await w.integrator.setMerchantDailyCeiling(50);
+      await w.integrator.connect(w.manager).setMerchantDailyLimit(shop, 40);
+      await w.integrator.connect(w.faceCheck).confirmFace(shop);
+      expect(await w.integrator.faceChecked(shop)).to.equal(true);
+      expect(await w.integrator.merchantDailyLimit(shop)).to.equal(40);
+      // Nor the general limit, when the Safe has set it above 30.
+      await w.integrator.setLimitBounds(1, 50, USDC(1), USDC(100));
+      await w.integrator.setDailyLimit(35);
+      await w.integrator.connect(w.faceCheck).confirmFace(w.shop.address);
+      expect(await limitOf(w, w.shop)).to.equal(35);
+      expect(await w.integrator.merchantDailyLimit(w.shop.address)).to.equal(0);
+    });
+
+    it("does not lower a shop when the Safe has put the ceiling under the general limit", async function () {
+      const w = await withNewShop();
+      await w.integrator.setMerchantDailyCeiling(10);
+      await w.integrator.connect(w.faceCheck).confirmFace(w.newShop.address);
       expect(await limitOf(w, w.newShop)).to.equal(25);
     });
 
@@ -1540,19 +1579,20 @@ describe("Merchant terminal V4: who may do what", function () {
 
     it("a MANAGER sets one shop's limit between the minimum and the ceiling, not one above", async function () {
       const w = await withNewShop();
+      await w.integrator.setDailyLimit(5);
       const shop = w.newShop.address;
       const set = (limit: number | bigint) =>
         w.integrator.connect(w.manager).setMerchantDailyLimit(shop, limit);
-      for (const good of [1, 6, 25]) {
+      for (const good of [1, 6, 30]) {
         await expect(set(good)).to.emit(w.integrator, "MerchantDailyLimitSet").withArgs(shop, good);
         expect(await limitOf(w, w.newShop)).to.equal(good);
       }
-      for (const bad of [26, 1000, ethers.MaxUint256])
+      for (const bad of [31, 1000, ethers.MaxUint256])
         await expectRefused(w, set(bad), ["LimitOutOfBounds"]);
-      expect(await limitOf(w, w.newShop)).to.equal(25);
+      expect(await limitOf(w, w.newShop)).to.equal(30);
       expect(await limitOf(w, w.shop)).to.equal(5); // nobody else moved
 
-      await w.integrator.setLimitBounds(3, 25, USDC(1), USDC(100));
+      await w.integrator.setLimitBounds(3, 30, USDC(1), USDC(100));
       await expectRefused(w, set(2), ["LimitOutOfBounds"]);
       await set(3);
       await expectSalesLeft(w, w.newShop, 3);
@@ -1579,6 +1619,7 @@ describe("Merchant terminal V4: who may do what", function () {
 
     it("the Safe raises the ceiling, and then a MANAGER can give one shop more", async function () {
       const w = await withNewShop();
+      await w.integrator.setDailyLimit(5);
       const shop = w.newShop.address;
       const manager = w.integrator.connect(w.manager);
       await expectRefused(w, manager.setMerchantDailyLimit(shop, 40), ["LimitOutOfBounds"]);
@@ -1587,26 +1628,27 @@ describe("Merchant terminal V4: who may do what", function () {
       await expectRefused(w, manager.setMerchantDailyLimit(shop, 41), ["LimitOutOfBounds"]);
       await expectSalesLeft(w, w.newShop, 40);
       // The general limit has its own maximum, which did not move.
-      await expectRefused(w, w.integrator.setDailyLimit(26), ["LimitOutOfBounds"]);
+      await expectRefused(w, w.integrator.setDailyLimit(31), ["LimitOutOfBounds"]);
     });
 
     it("lowering the ceiling binds every own limit at once", async function () {
       const w = await withNewShop();
+      await w.integrator.setDailyLimit(5);
       await w.integrator.connect(w.faceCheck).confirmFace(w.newShop.address);
       for (let i = 0; i < 9; i++) await sell(w, w.newShop, USDC(1));
       await w.integrator.setMerchantDailyCeiling(10);
       expect(await w.integrator.getDailyTxInfo(w.newShop.address)).to.deep.equal([9n, 10n]);
       await expectSalesLeft(w, w.newShop, 1);
-      await w.integrator.setMerchantDailyCeiling(12); // the 25 is still written down
+      await w.integrator.setMerchantDailyCeiling(12); // the 30 is still written down
       await expectSalesLeft(w, w.newShop, 2);
 
-      await w.integrator.setLimitBounds(3, 25, USDC(1), USDC(100));
+      await w.integrator.setLimitBounds(3, 30, USDC(1), USDC(100));
       await expectRefused(w, w.integrator.setMerchantDailyCeiling(2), ["LimitOutOfBounds"]);
       await expectRefused(w, w.integrator.setMerchantDailyCeiling(2n ** 64n), ["LimitOutOfBounds"]);
       await w.integrator.setMerchantDailyCeiling(3);
       expect(await limitOf(w, w.newShop)).to.equal(3);
       await w.integrator.connect(w.faceCheck).confirmFace(w.shop.address);
-      expect(await limitOf(w, w.shop)).to.equal(3); // a face check stays under it too
+      expect(await limitOf(w, w.shop)).to.equal(5); // a face check never lowers it
     });
 
     it("setLimitBounds refuses an empty range, a zero minimum and numbers that do not fit", async function () {
@@ -1614,33 +1656,34 @@ describe("Merchant terminal V4: who may do what", function () {
       const [one, hundred] = [USDC(1), USDC(100)];
       const tooBig = 2n ** 64n;
       for (const wrong of [
-        [0, 25, one, hundred],
-        [26, 25, one, hundred],
+        [0, 30, one, hundred],
+        [31, 30, one, hundred],
         [1, tooBig, one, hundred],
-        [1, 25, 0, hundred],
-        [1, 25, hundred + 1n, hundred],
-        [1, 25, one, tooBig],
+        [1, 30, 0, hundred],
+        [1, 30, hundred + 1n, hundred],
+        [1, 30, one, tooBig],
       ])
         await expectRefused(w, w.integrator.setLimitBounds(...wrong), ["LimitOutOfBounds"]);
-      expect(await w.integrator.limitBounds()).to.deep.equal([1n, 25n, one, hundred]);
+      expect(await w.integrator.limitBounds()).to.deep.equal([1n, 30n, one, hundred]);
       await w.integrator.setLimitBounds(1, tooBig - 1n, 1, tooBig - 1n); // the widest there is
       await w.integrator.setLimitBounds(7, 7, one, one); // and the narrowest
     });
 
     it("setLimitBounds refuses a minimum above the ceiling for one shop's own limit", async function () {
-      const w = await loadFixture(world); // the ceiling starts at 25
+      const w = await loadFixture(world); // the ceiling starts at 30
       const range = (minDaily: number) =>
         w.integrator.setLimitBounds(minDaily, 50, USDC(1), USDC(100));
       // No own limit would fit any more: every one a MANAGER sets would be refused.
-      await expectRefused(w, range(26), ["LimitOutOfBounds"]);
-      expect(await w.integrator.limitBounds()).to.deep.equal([1n, 25n, USDC(1), USDC(100)]);
-      await range(25);
-      await w.integrator.setMerchantDailyCeiling(26);
-      await range(26);
+      await expectRefused(w, range(31), ["LimitOutOfBounds"]);
+      expect(await w.integrator.limitBounds()).to.deep.equal([1n, 30n, USDC(1), USDC(100)]);
+      await range(30);
+      await w.integrator.setMerchantDailyCeiling(31);
+      await range(31);
     });
 
     it("a new range pulls the general limit and every cap inside at once", async function () {
       const w = await withNewShop();
+      await w.integrator.setDailyLimit(5);
       await w.integrator.connect(w.manager).setMerchantDailyLimit(w.newShop.address, 2);
       const up = await w.integrator.setLimitBounds(8, 25, USDC(60), USDC(100));
       await expect(up).to.emit(w.integrator, "DailyLimitSet").withArgs(8); // 5 was too low

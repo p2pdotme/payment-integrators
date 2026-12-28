@@ -29,7 +29,8 @@
  *                          its code comes from, after you found it on the Safe team's list
  *   RELAX_SAFE_CHECK=1     testnets only: problems with the Safe become warnings
  *   DEPLOY_AGAIN=1         this wallet has the same contract with other settings, and you
- *                          want one more (for example a new Router)
+ *                          want one more. To replace only V4's Router, use
+ *                          scripts/deploy-link-router.ts
  *   LOGS_RPC, LOG_CHUNK    optional: another RPC for past events, blocks per request
  *
  * It reads old states of the chain, so the network's RPC must keep them (an archive node).
@@ -42,7 +43,7 @@
  */
 import { ethers, network } from "hardhat";
 import { logsProvider, runScript } from "./lib/chain";
-import { registrationCalls } from "./lib/registration";
+import { proposalFor, registrationCalls } from "./lib/registration";
 import { deployMerchantTerminal } from "./lib/deployTerminal";
 import { listOf, printSafe, safeFromEnv } from "./lib/superAdmin";
 
@@ -97,14 +98,20 @@ export async function main() {
     "\n2. p2p.me registers the integrator, only after step 1. Before the Safe has set the"
   );
   console.log("   hold times, the money of new sales would be locked for 10 minutes only.");
-  console.log("   To the Diamond, from their side:");
+  console.log("   It takes two of their Safes: the Marketing Safe proposes each call first, then");
+  console.log("   the Dev Safe sends it. To the Diamond, from their side:");
   for (const c of await registrationCalls(
     ethers.provider,
     input.diamond,
     d.integrator,
     d.proxyImpl
   )) {
-    console.log(`     ${c.words}`);
+    const proposal = await proposalFor(ethers.provider, input.diamond, c.data);
+    if (proposal) {
+      console.log(`     Marketing Safe: ${proposal.words}`);
+      console.log(`     data ${proposal.data}`);
+    }
+    console.log(`     Dev Safe: ${c.words}`);
     console.log(`     data ${c.data}`);
   }
   console.log(
