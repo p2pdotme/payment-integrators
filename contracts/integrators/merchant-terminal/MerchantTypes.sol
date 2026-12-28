@@ -24,6 +24,15 @@ library MerchantTypes {
         uint256 unlockTimestamp;
     }
 
+    struct PendingWithdrawal {
+        address merchant;
+        uint256 amount;
+        bool settled;
+        bool upiDelivered;
+        uint256 feeAdvanced;
+        bool slotFreed;
+    }
+
     struct Merchant {
         address merchantAddr;
         // ENCRYPTED payout handle. The raw UPI / PIX / CBU / alias must NEVER be
