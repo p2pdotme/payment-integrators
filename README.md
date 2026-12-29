@@ -1,5 +1,7 @@
 # payment-integrators
 
+> **Building something?** Start at [p2pkit.com](https://p2pkit.com). It shows the four ways to integrate, and whether you need your own contract at all. Questions: info@p2pkit.com
+
 Open source Solidity integrators for the **P2P B2B checkout protocol**.
 
 P2P is a B2B checkout layer that lets businesses accept local fiat payments (UPI, PIX, SPEI, …) and settle in USDC on Base. An **integrator** is a contract that sits between an end-user and the P2P Diamond protocol, enforcing app-specific rules (per-tx limits, daily caps, product-quantity logic, custom routing) and delivering the on-chain side of the purchase once fiat settles.
@@ -9,14 +11,14 @@ This repository is the canonical home for:
 - The protocol-side interfaces every integrator must satisfy
 - The reference `UserProxy` (CREATE2 per-user proxy) every integrator must use
 - A worked `ExampleIntegrator` to fork from
-- Production integrators (currently: `LotPotCheckoutIntegrator`)
+- Production integrators
 - The CONTRIBUTING + WHITELISTING process for getting a new integrator approved on the Diamond
 
 ## Accepted integrators
 
 | Name | Location | Network | Status | Whitelisted address |
 |---|---|---|---|---|
-| LotPot | `contracts/integrators/lotpot/LotPotCheckoutIntegrator.sol` | Base mainnet | Production | [`0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132`](https://basescan.org/address/0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132) |
+| LotPot | `contracts/integrators/lotpot/LotPotCheckoutIntegrator.sol` | Base mainnet | Retired | [`0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132`](https://basescan.org/address/0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132) |
 | Example | `contracts/integrators/ExampleIntegrator.sol` | — | Reference (not whitelisted) | n/a |
 
 > PR merge ≠ whitelisting. The Diamond holds an explicit allowlist that gates which integrator contracts can place B2B orders. See [docs/WHITELISTING.md](docs/WHITELISTING.md).
