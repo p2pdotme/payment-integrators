@@ -70,7 +70,10 @@ async function main() {
   console.log(`       registerIntegrator(integrator            = ${address},`);
   console.log(`                          usdcThroughIntegrator = true,`);
   console.log(`                          proxyImpl             = ${proxyImpl},`);
-  console.log(`                          cancelCallbackEnabled = false)`);
+  console.log(`                          cancelCallbackEnabled = <true or false>)`);
+  console.log(
+    "     (docs/WHITELISTING.md says which one; ExampleIntegrator gives a daily count back on cancel)"
+  );
   console.log("     on the Diamond once verification passes.");
   console.log("  3. Register your business clients on the integrator: registerClient(clientAddr).");
   console.log("  4. Set per-currency RP rates: setRpToUsdc(currency, usdcPerRp).");

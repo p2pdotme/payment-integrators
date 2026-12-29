@@ -17,9 +17,8 @@ For a new integrator, every checkbox below must be ticked before maintainers can
 
 ## Linked issues
 
-<!-- If this fixes a reported bug. New integrators: say here that you have already talked to us (info@p2pkit.com or your Telegram group). -->
-
-Closes #
+- Fixes a reported bug: closes #
+- New integrator: we talked to the P2P team on <!-- date -->, by <!-- info@p2pkit.com, or your Telegram group -->
 
 ## Security checklist (required for any contract change)
 

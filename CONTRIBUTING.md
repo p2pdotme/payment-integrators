@@ -54,7 +54,7 @@ Mocks for upstream protocols you depend on go under `contracts/test/`. Do not im
 - **SPDX license header**: `// SPDX-License-Identifier: Apache-2.0` (must match repo license).
 - **Solidity pragma**: `^0.8.20` minimum. Use `^0.8.28` if you need a 0.8.28-only feature.
 - **NatSpec** on every external function and on the contract itself.
-- **Implements `IP2PIntegrator`** correctly. The Diamond will call `validateOrder`, `onOrderComplete`, and `onOrderCancel` — all three must be wired.
+- **Implements `IP2PIntegrator`** correctly. The Diamond calls `validateOrder` and `onOrderComplete`, and also `onOrderCancel` if you ask for `cancelCallbackEnabled` in your [whitelist request](docs/WHITELISTING.md#3-send-your-whitelist-request). All three must be wired.
 - **Use the canonical `UserProxy`** at `contracts/base/UserProxy.sol`. Per-user state and CREATE2 deployments must match the bytecode the Diamond expects. Forking the proxy will fail `registerIntegrator`.
 - **No upgradeability**. Integrators are immutable contracts. If you need to ship a new version, deploy a new integrator and request re-whitelisting.
 - **No `selfdestruct`**, no `delegatecall` to user-controlled addresses.

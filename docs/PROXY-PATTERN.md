@@ -4,7 +4,7 @@ This document explains why `UserProxy` exists, what its API actually is, and wha
 
 > ### ⚠ The proxy implementation is **immutable** for the lifetime of an integrator registration
 >
-> When the protocol owner calls `registerIntegrator(integrator, usdcThroughIntegrator, proxyImpl)`, the `proxyImpl` address — and therefore the **bytecode** at that address — is pinned in the Diamond's `IntegratorConfig` for that integrator. The Diamond's CREATE2 authorization check computes the expected per-user proxy address from this pinned bytecode hash. If the bytecode changes (or you ship a fork of `UserProxy.sol`), every per-user proxy address shifts and the Diamond will reject every call from the new proxies as if they were unrelated contracts. Existing per-user proxies that were deployed against the old bytecode continue to work — the registration record is what got bricked, not their deployments.
+> When the protocol owner calls `registerIntegrator(integrator, usdcThroughIntegrator, proxyImpl, cancelCallbackEnabled)`, the `proxyImpl` address — and therefore the **bytecode** at that address — is pinned in the Diamond's `IntegratorConfig` for that integrator. The Diamond's CREATE2 authorization check computes the expected per-user proxy address from this pinned bytecode hash. If the bytecode changes (or you ship a fork of `UserProxy.sol`), every per-user proxy address shifts and the Diamond will reject every call from the new proxies as if they were unrelated contracts. Existing per-user proxies that were deployed against the old bytecode continue to work — the registration record is what got bricked, not their deployments.
 >
 > Concrete consequences:
 >

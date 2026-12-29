@@ -53,7 +53,9 @@ This is the most important step — the entire point of the whitelist preflight 
    - Compare the bytecode-without-the-metadata-suffix on both sides (strip the last 53 bytes), OR
    - Accept that the hash will differ if anything in the compilation inputs (source paths, optimizer settings, compiler patch version) changed, and report this clearly.
 
-   In the whitelist request, report **both**: the raw on-chain hash AND the artifact's hash. If they match exactly: great. If they only match modulo the metadata suffix: report this as "metadata-stripped match" — the protocol team can decide whether that's acceptable.
+   **Immutables:** the values set in the constructor (`diamond`, `usdc`, `owner`, `proxyImpl` and others) are zeros in the artifact and real values on-chain, so a correct deployment doesn't match until you mask them. Take the positions from `evm.deployedBytecode.immutableReferences` in the matching `artifacts/build-info/*.json`, set those bytes to zero on both sides, then hash. Check the real values separately with the contract's getters.
+
+   In the whitelist request, report **both**: the raw on-chain hash AND the artifact's hash. If they match exactly: great. If they only match with the immutables masked: that counts as an exact match, so say they were masked. If they also need the metadata suffix stripped: report this as "metadata-stripped match" — the protocol team can decide whether that's acceptable.
 
 4. Resolve the **merged commit SHA** that produced this artifact. The simplest heuristic:
    - Look at `git log --oneline -- contracts/integrators/<dir>/` and pick the most recent commit on `main` that touched the integrator's directory.
@@ -81,9 +83,9 @@ Ask the user, one at a time, with sensible defaults:
 6. **Sourcify URL** [optional].
 7. **Expected `circleId`(s)** — one or more numeric IDs. Read [docs/INTEGRATORS.md](../../../docs/INTEGRATORS.md) for context on what a circleId is if the user is unsure.
 8. **Owner address** of the integrator (the address that called `setBaseTxLimit` / `setMaxTxLimit` / etc.) — read via `cast call <addr> "owner()(address)"`.
-9. **Operational contact** for incident response — default `dev@p2p.me`.
+9. **Operational contact** for incident response — required, and it must be the user's own (an email address or a Telegram handle). Never fill in a P2P address: this is how P2P reaches them.
 10. **`usdcThroughIntegrator`** — `true` or `false`, pinned at registration. It must match what the integrator's `onOrderComplete` expects.
-11. **`cancelCallbackEnabled`** — `true` or `false`, default `false`. Before you write `true`, check in the source that `onOrderComplete` accepts an order that was cancelled before, and that `onOrderCancel` copes with being called more than once. If either fails, say so and write `false`.
+11. **`cancelCallbackEnabled`** — `true` or `false`. Read the integrator's `onOrderCancel` and its docs page first. If it gives something back there (a daily count, an in-flight slot, a single-use link), it needs `true`; otherwise `false`. Before you write `true`, check that `onOrderComplete` accepts an order that was cancelled before, and that `onOrderCancel` copes with being called more than once. If it needs `true` but fails either check, stop: the contract has to be fixed, merged and deployed again first.
 
 ## Step 5 — Write the request
 

@@ -46,7 +46,7 @@ Ask the user, one question at a time, with sensible defaults. Show the default i
    - `lotpot` — credit/redemption pattern (USDC strands on proxy until upstream call succeeds). Use [LotPotCheckoutIntegrator](../../../contracts/integrators/lotpot/LotPotCheckoutIntegrator.sol) as the reference.
    - `custom` — keep the bare template TODOs intact, let the user fill them in.
 3. **USDC routing** — `usdcThroughIntegrator: true | false`. Default `true` for `example` flavor, `false` for `lotpot` flavor (USDC goes straight to the user's proxy) and other direct-to-`recipientAddr` flows. Warn the user that this value is pinned at `registerIntegrator` time and cannot be changed without re-registration.
-4. **Maintainer contact** — email or GitHub handle that goes in the docs page and (later) the whitelist request. Default to the `dev@p2p.me` alias used elsewhere in the repo.
+4. **Maintainer contact** — email or GitHub handle that goes in the docs page and (later) the whitelist request. It must be the builder's own, so there is no default.
 
 ## Step 3 — Scaffold files
 

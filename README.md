@@ -11,14 +11,14 @@ This repository is the canonical home for:
 - The protocol-side interfaces every integrator must satisfy
 - The reference `UserProxy` (CREATE2 per-user proxy) every integrator must use
 - A worked `ExampleIntegrator` to fork from
-- Production integrators
+- The integrators partners have built, one folder each in `contracts/integrators/`
 - The CONTRIBUTING + WHITELISTING process for getting a new integrator approved on the Diamond
 
 ## Accepted integrators
 
 | Name | Location | Network | Status | Whitelisted address |
 |---|---|---|---|---|
-| LotPot | `contracts/integrators/lotpot/LotPotCheckoutIntegrator.sol` | Base mainnet | Retired | [`0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132`](https://basescan.org/address/0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132) |
+| LotPot | `contracts/integrators/lotpot/LotPotCheckoutIntegrator.sol` | Base mainnet | Deregistered | [`0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132`](https://basescan.org/address/0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132) |
 | Example | `contracts/integrators/ExampleIntegrator.sol` | — | Reference (not whitelisted) | n/a |
 
 > PR merge ≠ whitelisting. The Diamond holds an explicit allowlist that gates which integrator contracts can place B2B orders. See [docs/WHITELISTING.md](docs/WHITELISTING.md).

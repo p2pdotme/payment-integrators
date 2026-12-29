@@ -6,7 +6,7 @@ This is the canonical list of integrators that are whitelisted on the P2P Diamon
 
 | Integrator | Address                                      | Source commit                                        | Whitelisted since         | Status     |
 | ---------- | -------------------------------------------- | ---------------------------------------------------- | ------------------------- | ---------- |
-| LotPot     | `0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132` | <!-- TODO: backfill from p2p-checkout commit SHA --> | <!-- TODO: YYYY-MM-DD --> | Production |
+| LotPot     | `0xb901c3399ED225e4C6c7bfbd8DABA16BBF340132` | <!-- TODO: backfill from p2p-checkout commit SHA --> | <!-- TODO: YYYY-MM-DD --> | Deregistered |
 
 ## Base Sepolia (chainId 84532)
 

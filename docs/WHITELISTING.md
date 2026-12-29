@@ -43,7 +43,7 @@ Fill in the form in [`WHITELIST-REQUEST-TEMPLATE.md`](WHITELIST-REQUEST-TEMPLATE
 - **Runtime bytecode hash**: `keccak256(<runtime bytecode>)` — paste output of `cast code <addr> | cast keccak`
 - **Expected `circleId`(s)**: integer(s) the integrator will pass to `placeB2BOrder`
 - **`usdcThroughIntegrator`**: `true` or `false` — pinned at registration. `true` routes BUY proceeds to the integrator on completion (e.g. `ExampleIntegrator`); `false` routes direct to the order's `recipientAddr` (e.g. LotPot, where that's the user's proxy). Must match what the integrator's `onOrderComplete` was coded to expect.
-- **`cancelCallbackEnabled`**: `true` or `false` — whether the Diamond calls your `onOrderCancel` when a BUY order is cancelled. Leave it `false` unless you need it. With `true`, `onOrderComplete` must still accept an order that was cancelled before, because a won dispute completes it later, and `onOrderCancel` must cope with being called more than once.
+- **`cancelCallbackEnabled`**: `true` or `false` — whether the Diamond calls your `onOrderCancel` when a BUY order is cancelled. Say `true` if your contract gives something back there, such as a daily count, an in-flight slot or a single-use link: with `false` the Diamond never calls it, and a cancelled or expired order keeps what it took. With `true`, `onOrderComplete` must still accept an order that was cancelled before, because a won dispute completes it later, and `onOrderCancel` must cope with being called more than once.
 - **Operational contact**: how to reach you for incident response
 
 ### 4. P2P team verifies + whitelists
@@ -54,7 +54,7 @@ Reviewers:
 2. Confirm verified source on Etherscan matches the merged commit.
 3. Confirm the integrator's pinned `proxyImpl` matches the canonical `UserProxy` bytecode. This is an **off-chain review check** — the Diamond does not re-verify proxy bytecode on `registerIntegrator`; it only stores the address. If a non-canonical `proxyImpl` is registered, the CREATE2 auth path still works (clones of the non-canonical impl will pass `msg.sender` derivation) but the proxy's USDC-trapping behavior would be whatever the non-canonical impl implements. The off-chain bytecode-match is therefore the actual security gate.
 4. Confirm constructor parameters (Diamond address, USDC address, per-tx and daily limits, etc.) are correct.
-5. Submit `registerIntegrator(integrator, usdcThroughIntegrator, proxyImpl, cancelCallbackEnabled)` on the Diamond (gated by `onlySuperAdmin`).
+5. Submit `registerIntegrator(integrator, usdcThroughIntegrator, proxyImpl, cancelCallbackEnabled)` on the Diamond (gated by `onlySuperAdmin`). The older Base Sepolia Diamond (`0xeb0BB8E3c014D915D9B2df03aBB130a1Fb44beb9`) takes only the first three, and turns the callback on with `setIntegratorCancelCallback(integrator, true)`.
 
 **`proxyImpl` is set-once per integrator.** Re-registering the same integrator address with a different `proxyImpl` reverts with `B2BProxyImplLocked` — this is the on-chain enforcement that prevents a registered integrator from later rotating its proxy implementation under existing clones. The other fields (`isActive`, `usdcThroughIntegrator`, `cancelCallbackEnabled`) can be re-asserted by calling `registerIntegrator` again with the same `proxyImpl`. To take an integrator offline, use `deactivateIntegrator(integrator)`; in-flight orders continue to complete, only new placements fail.
 
