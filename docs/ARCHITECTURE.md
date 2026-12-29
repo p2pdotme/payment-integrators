@@ -29,7 +29,7 @@ An **integrator** is the contract that sits between a user-facing checkout flow 
 6. Diamond calls `integrator.onOrderComplete(orderId, user, amount, recipientAddr)`.
 7. Integrator routes USDC into the business client by calling `client.onCheckoutPayment(user, usdcAmount, productId, quantity)`. The client delivers the product (mint NFTs, credit balances, etc.).
 
-If the order is cancelled at any point (expiry, dispute, manual), Diamond calls `integrator.onOrderCancel(orderId)`. The integrator should reverse any per-user accounting it consumed during `validateOrder` (e.g. release the daily-count debit).
+If the order is cancelled at any point (expiry, dispute, manual), Diamond calls `integrator.onOrderCancel(orderId)`, but only for BUY orders, and only if the integrator was registered with `cancelCallbackEnabled = true`. The integrator should reverse any per-user accounting it consumed during `validateOrder` (e.g. release the daily-count debit).
 
 ## Why `UserProxy` exists
 
@@ -51,7 +51,7 @@ Every integrator must implement [`IP2PIntegrator`](../contracts/interfaces/IP2PI
 
 - `validateOrder(user, amount, currency)` — called by the Diamond at `placeB2BOrder` time to apply integrator-specific limits before the order is recorded. Reverting blocks the order.
 - `onOrderComplete(orderId, user, amount, recipientAddr)` — called by the Diamond when fiat settles. Integrator routes USDC to the client and triggers delivery.
-- `onOrderCancel(orderId)` — called by the Diamond on cancellation. Integrator should release whatever consumable state it debited in `validateOrder`.
+- `onOrderCancel(orderId)` — called by the Diamond when a BUY order is cancelled, if `cancelCallbackEnabled` is on. Integrator should release whatever consumable state it debited in `validateOrder`.
 
 These are the protocol's contract with the integrator. Everything else (per-tx limits, RP curve, quantity, credit redemption, …) is an integrator-private concern.
 

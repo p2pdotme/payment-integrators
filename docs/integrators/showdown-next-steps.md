@@ -43,7 +43,7 @@ The contract is single-token by design (`usdc` is both what the Diamond settles 
 ## 2. Verification + whitelist request
 
 - **Basescan verification has not run** — there's no `BASESCAN_API_KEY` in `.env`. It's required by [`WHITELISTING.md`](../WHITELISTING.md) step 2 before a formal whitelist request. `scripts/local/deploy-showdown.ts` prints the exact `hardhat verify` command.
-- The Sepolia registration was done directly by the super-admin (the deployer holds that role). A formal **Whitelist request** issue is still the right artifact for mainnet, and needs: network, integrator address, pinned `proxyImpl`, `usdcThroughIntegrator = false`, deployer, merged commit hash, bytecode hash, Etherscan link, expected `circleId`(s), and an operational contact.
+- The Sepolia registration was done directly by the super-admin (the deployer holds that role). Mainnet still needs a formal whitelist request, sent as [`WHITELISTING.md`](../WHITELISTING.md) says, with: network, integrator address, pinned `proxyImpl`, `usdcThroughIntegrator = false`, `cancelCallbackEnabled = true`, deployer, merged commit hash, bytecode hash, Etherscan link, expected `circleId`(s), and an operational contact.
 - Reviewers should confirm `proxyImpl` matches the canonical `UserProxy` bytecode — that check is off-chain and is the actual security gate.
 
 ## 3. simple-kyc tenant registration

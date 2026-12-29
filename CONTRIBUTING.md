@@ -12,7 +12,7 @@ Thanks for your interest in adding an integrator to the P2P protocol. This docum
 
 ## Before you start
 
-Open an issue using the **"New integrator proposal"** template so we can sanity-check fit before you spend time. Tell us:
+Email info@p2pkit.com before you write any Solidity, or ask in your Telegram group if you have one, so we can check the fit before you spend time. Tell us:
 
 - What product / business client this integrator serves
 - Why the existing integrators don't fit
@@ -54,7 +54,7 @@ Mocks for upstream protocols you depend on go under `contracts/test/`. Do not im
 - **SPDX license header**: `// SPDX-License-Identifier: Apache-2.0` (must match repo license).
 - **Solidity pragma**: `^0.8.20` minimum. Use `^0.8.28` if you need a 0.8.28-only feature.
 - **NatSpec** on every external function and on the contract itself.
-- **Implements `IP2PIntegrator`** correctly. The Diamond will call `validateOrder`, `onOrderComplete`, and `onOrderCancel` — all three must be wired.
+- **Implements `IP2PIntegrator`** correctly. The Diamond calls `validateOrder` and `onOrderComplete`, and also `onOrderCancel` if you ask for `cancelCallbackEnabled` in your [whitelist request](docs/WHITELISTING.md#3-send-your-whitelist-request). All three must be wired.
 - **Use the canonical `UserProxy`** at `contracts/base/UserProxy.sol`. Per-user state and CREATE2 deployments must match the bytecode the Diamond expects. Forking the proxy will fail `registerIntegrator`.
 - **No upgradeability**. Integrators are immutable contracts. If you need to ship a new version, deploy a new integrator and request re-whitelisting.
 - **No `selfdestruct`**, no `delegatecall` to user-controlled addresses.
@@ -134,7 +134,7 @@ slither contracts/integrators/<your-name>
 Merging puts your code in the repo. To go live on mainnet:
 
 1. Deploy + verify on Etherscan / Sourcify.
-2. Open a **"Whitelist request"** issue with deployed address, bytecode hash, expected `circleId`(s), and verification links.
+2. Fill in the [whitelist request](docs/WHITELIST-REQUEST-TEMPLATE.md) and send it to info@p2pkit.com, or post it in your Telegram group.
 3. P2P team verifies bytecode matches the merged commit, then submits the whitelist transaction.
 
 See [`docs/WHITELISTING.md`](docs/WHITELISTING.md) for the full flow.

@@ -59,9 +59,10 @@ contract MyIntegrator is IP2PIntegrator {
     IERC20 public immutable usdc;
     address public immutable owner;
     /// @notice Pinned at deploy. Submit this address alongside the integrator
-    ///         address when filing the whitelist request — the Diamond's
-    ///         `registerIntegrator(integrator, proxyImpl, source)` records it
-    ///         for the CREATE2-auth path that authorizes proxy calls.
+    ///         address in the whitelist request — the Diamond's
+    ///         `registerIntegrator(integrator, usdcThroughIntegrator, proxyImpl,
+    ///         cancelCallbackEnabled)` records it for the CREATE2-auth path
+    ///         that authorizes proxy calls.
     address public immutable proxyImpl;
 
     // ─── State ────────────────────────────────────────────────────────

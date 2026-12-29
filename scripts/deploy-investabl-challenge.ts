@@ -89,10 +89,11 @@ async function main() {
   console.log("");
   console.log("Next steps:");
   console.log("  1. Verify on Basescan / Sourcify (reviewers diff source vs the merged commit).");
-  console.log("  2. File a Whitelist request issue (docs/WHITELISTING.md). The P2P team calls:");
+  console.log("  2. Send your whitelist request (see docs/WHITELISTING.md). The P2P team calls:");
   console.log(`       registerIntegrator(integrator = ${address},`);
   console.log(`                          usdcThroughIntegrator = false,`);
-  console.log(`                          proxyImpl  = ${proxyImpl})`);
+  console.log(`                          proxyImpl  = ${proxyImpl},`);
+  console.log(`                          cancelCallbackEnabled = <true or false>)`);
   console.log(
     "  3. Optionally setTreasury(<Base treasury>) if proceeds should not accrue to owner."
   );
