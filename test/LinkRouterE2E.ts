@@ -764,7 +764,7 @@ describe("LinkRouter — sponsored end to end, real EntryPoint", function () {
         expect((await integrator.getLink(linkId)).uses).to.equal(0);
       }
 
-      it("the cap per sale still holds: 60 USDC is refused, an INR shop's cap is 50", async function () {
+      it("the cap per sale still holds: 60 USDC is refused, the cap in INR is 50", async function () {
         await expectRefused(ownLink, USDC(60), "ExceedsPerTxCap");
       });
 

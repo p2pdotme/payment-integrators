@@ -17,7 +17,7 @@ import { JOB, actAs, deployTerminal, deployV3, linkIdOf } from "./helpers/mercha
  *
  *   1. it needs no more than in the previous version (a little more on an empty list),
  *      and "estimate plus 20%" is enough
- *   2. the longest list one hold can make
+ *   2. the longest list one hold can make, and two holds of a shop with several currencies
  *   3. if the callback fails after all, anybody can bring the sale in
  *   4. the cancel callback
  *   5. how long the list gets in 40 days, and what a withdrawal leaves of it
@@ -27,6 +27,7 @@ import { JOB, actAs, deployTerminal, deployV3, linkIdOf } from "./helpers/mercha
 
 const SECTOR = ethers.encodeBytes32String("Retail");
 const INR = ethers.encodeBytes32String("INR");
+const BRL = ethers.encodeBytes32String("BRL");
 const PK = "04" + "ab".repeat(64);
 const MINUTE = 60n;
 const HOUR = 3600n;
@@ -55,6 +56,9 @@ const MOST_COUNTER = 370_000n;
 
 /** The same for the dearest kind of sale: see part 2. */
 const MOST_OF_ALL = 390_000n;
+
+/** A sale at the counter in a shop that sells in currencies with two different holds. */
+const MOST_TWO_HOLDS = 500_000n;
 
 /** p2p.me gives the cancel callback this much. It may need a fifth of it. */
 const CANCEL_CAP = 250_000n;
@@ -154,10 +158,10 @@ async function openShop(version: "v3" | "v4", hold: bigint) {
   };
 
   /** A sale at the counter is placed, one minute before `second`. */
-  const placedBefore = async (second: bigint, amount = SALE) => {
+  const placedBefore = async (second: bigint, amount = SALE, currency = INR) => {
     await time.setNextBlockTimestamp(second - MINUTE);
     const id: bigint = await diamond.nextOrderId();
-    await terminal.connect(shop).userPlaceOrder(client.target, 1, amount, INR, 1, PK, PLENTY);
+    await terminal.connect(shop).userPlaceOrder(client.target, 1, amount, currency, 1, PK, PLENTY);
     return id;
   };
 
@@ -386,6 +390,55 @@ describe("Merchant terminal: the gas of a completed sale", function () {
         .to.emit(v4, "OrderCompleted")
         .withArgs(id, shop.address, usd("4.875"), unlockOf(seconds[65], HOURS_36));
       expect(await s.entries()).to.equal(66);
+    });
+  });
+
+  // A shop that takes INR (15 days) and BRL (36 hours) has a set of amounts for each.
+  describe("2b. a full list for each of two holds: 130 amounts", function () {
+    const long = stepOf(DAYS_15);
+    const short = stepOf(HOURS_36);
+
+    /** INR in each step of 15 days and BRL in each step of the last 36 hours, then one more BRL. */
+    async function fullOfBoth(version: "v3" | "v4") {
+      const s = await openShop(version, DAYS_15);
+      const { terminal, diamond } = s;
+      const start = s.midnight + long / 2n;
+      const end = start + 65n * long;
+      const sales = [
+        ...range(65).map((k) => ({ at: start + k * long, hold: DAYS_15 })),
+        ...range(65).map((k) => ({ at: end - (65n - k) * short + 5n * MINUTE, hold: HOURS_36 })),
+      ].sort((a, b) => Number(a.at - b.at));
+      // These sales go straight to the callback, without an order that knows its currency,
+      // so they take the shop's own one. Its hold is switched for them instead.
+      let set = DAYS_15;
+      for (const { at, hold } of sales) {
+        if (hold !== set) await terminal.setLockPeriod(INR, (set = hold));
+        await s.sold([at]);
+      }
+      await terminal.setLockPeriod(INR, DAYS_15);
+      await terminal.setLockPeriod(BRL, HOURS_36);
+
+      const second = end + 5n * MINUTE;
+      const id = await s.placedBefore(second, SALE, BRL);
+      const n: Need = {
+        moment: `BRL on ${version}`,
+        entries: await s.entries(),
+        ...(await s.needOf(id, second)),
+      };
+      await time.setNextBlockTimestamp(second);
+      await diamond.simulateOrderComplete(id, PLENTY);
+      return { n, second, list: await s.list() };
+    }
+
+    it(`a sale at the counter needs at most ${commas(MOST_TWO_HOLDS)} gas, and less than on V3`, async function () {
+      const v3 = await fullOfBoth("v3");
+      const { n, second, list } = await fullOfBoth("v4");
+      expect(n.need <= MOST_TWO_HOLDS, inWords(n)).to.equal(true);
+      expect(n.need < v3.n.need, `${inWords(n)}; ${inWords(v3.n)}`).to.equal(true);
+      expect(n.enough, inWords(n)).to.equal(true);
+      // It was the BRL hold, and both sets are full.
+      expect(list.map(([, unlock]) => unlock)).to.include(unlockOf(second, HOURS_36));
+      expect(list.length).to.equal(130);
     });
   });
 

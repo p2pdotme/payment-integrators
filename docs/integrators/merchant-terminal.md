@@ -26,7 +26,7 @@ The relayer is a separate Node service with its own repository. It drives the wa
 1. The shop's wallet calls `userPlaceOrder(client, productId, quantity, currency, circleId, pubKey)`.
 2. The integrator places the order on the Diamond through the shop's own `UserProxy`. The Diamond calls `validateOrder`, which applies the limits.
 3. The customer pays the LP. The shop's device marks the order paid. The LP confirms.
-4. The Diamond sends the USDC to the shop's proxy and calls `onOrderComplete`. The integrator pulls the USDC in, takes the fee (0 now) and credits the rest to the shop, locked for the hold time.
+4. The Diamond sends the USDC to the shop's proxy and calls `onOrderComplete`. The integrator pulls the USDC in, takes the fee (0 now) and credits the rest to the shop, locked for the hold time of the currency the customer paid in.
 
 ### Sale through a payment link
 
@@ -52,41 +52,41 @@ USDC above `totalOwed` belongs to no shop: fees, and USDC that somebody sent str
 
 Everybody else gets single jobs from the Safe. A job is a switch, not a level: no job includes another one. `rolesOf(who)` is the sum of the bits, and one wallet can hold several.
 
-| Job        | Bit | Allows                                                  |
-| ---------- | --- | ------------------------------------------------------- |
-| PAUSER     | 1   | pause new payments, once                                |
-| SUPPORT    | 2   | freeze a shop, clear a link's strikes                   |
-| MANAGER    | 4   | unfreeze a shop, set one shop's daily limit             |
-| FINANCE    | 8   | close a stuck fiat withdrawal                           |
+| Job        | Bit | Allows                                                             |
+| ---------- | --- | ------------------------------------------------------------------ |
+| PAUSER     | 1   | pause new payments, once                                           |
+| SUPPORT    | 2   | freeze a shop, clear a link's strikes                              |
+| MANAGER    | 4   | unfreeze a shop, set one shop's daily limit                        |
+| FINANCE    | 8   | close a stuck fiat withdrawal                                      |
 | FACE_CHECK | 16  | raise a shop to 30 sales a day after its face check, once per shop |
 
 `setRoles(who, roles)` replaces all jobs of that wallet. To add one, read `rolesOf` first and send the full sum. 0 takes all jobs away. The Safe passes every job check without holding a job. A missing job reverts with `MissingRole(bit)`, a Safe-only action with `OnlySuperAdmin()`. Only `revokeLink` (the link's owner or the Safe) and `resetLinkStrikes` revert with `NotLinkOwner()`, because the link's owner can call them too.
 
-| Action                                        | Function                                                                                  | Who                         |
-| --------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------- |
-| Give and take jobs                            | `setRoles`                                                                                | Safe                        |
-| Hand control to another Safe                  | `transferSuperAdmin`, then `acceptSuperAdmin` from the new one                            | Safe                        |
-| Set a shop's fee                              | `setFee`                                                                                  | Safe                        |
-| Collect fees and other surplus                | `skimExcess`                                                                              | Safe                        |
-| Daily limit of all shops without their own    | `setDailyLimit`                                                                           | Safe                        |
-| Cap per sale for a currency                   | `setPerTxCap`                                                                             | Safe                        |
-| Allowed range for both                        | `setLimitBounds`                                                                          | Safe                        |
-| Ceiling for a shop's own daily limit          | `setMerchantDailyCeiling`                                                                 | Safe                        |
-| Hold time                                     | `setSettlementPeriod`, `setLockPeriod`                                                    | Safe                        |
-| Set the Router                                | `setTrustedRelayer`                                                                       | Safe                        |
-| Switch link orders off and on                 | `setLinkOrdersEnabled`                                                                    | Safe                        |
-| End a pause early                             | `unpause`                                                                                 | Safe                        |
-| Stop withdrawals, end that stop early         | `stopWithdrawals`, `resumeWithdrawals`                                                    | Safe                        |
-| Move the balance of a shop frozen for 90 days | `adminEscheat`                                                                            | Safe                        |
-| Pause new payments                            | `pause`                                                                                   | PAUSER                      |
-| Freeze a shop                                 | `freezeMerchant`                                                                          | SUPPORT                     |
+| Action                                        | Function                                                                                  | Who                          |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------- |
+| Give and take jobs                            | `setRoles`                                                                                | Safe                         |
+| Hand control to another Safe                  | `transferSuperAdmin`, then `acceptSuperAdmin` from the new one                            | Safe                         |
+| Set a shop's fee                              | `setFee`                                                                                  | Safe                         |
+| Collect fees and other surplus                | `skimExcess`                                                                              | Safe                         |
+| Daily limit of all shops without their own    | `setDailyLimit`                                                                           | Safe                         |
+| Cap per sale for a currency                   | `setPerTxCap`                                                                             | Safe                         |
+| Allowed range for both                        | `setLimitBounds`                                                                          | Safe                         |
+| Ceiling for a shop's own daily limit          | `setMerchantDailyCeiling`                                                                 | Safe                         |
+| Hold time                                     | `setSettlementPeriod`, `setLockPeriod`                                                    | Safe                         |
+| Set the Router                                | `setTrustedRelayer`                                                                       | Safe                         |
+| Switch link orders off and on                 | `setLinkOrdersEnabled`                                                                    | Safe                         |
+| End a pause early                             | `unpause`                                                                                 | Safe                         |
+| Stop withdrawals, end that stop early         | `stopWithdrawals`, `resumeWithdrawals`                                                    | Safe                         |
+| Move the balance of a shop frozen for 90 days | `adminEscheat`                                                                            | Safe                         |
+| Pause new payments                            | `pause`                                                                                   | PAUSER                       |
+| Freeze a shop                                 | `freezeMerchant`                                                                          | SUPPORT                      |
 | Revoke a link (final)                         | `revokeLink`                                                                              | the link's owner or the Safe |
-| Clear a link's strikes                        | `resetLinkStrikes`                                                                        | SUPPORT or the link's owner |
-| Unfreeze a shop                               | `unfreezeMerchant`                                                                        | MANAGER                     |
-| Set one shop's daily limit                    | `setMerchantDailyLimit`                                                                   | MANAGER                     |
-| Confirm a face check                          | `confirmFace`                                                                             | FACE_CHECK                  |
-| Close a stuck fiat withdrawal                 | `adminAbortWithdrawal`, `adminForceSettle`, `adminForceUnwedge`, `adminForceAbandonWedge` | FINANCE                     |
-| Credit a completed sale that was missed       | `sweepStrandedBuy`                                                                        | anyone (see Recovery)       |
+| Clear a link's strikes                        | `resetLinkStrikes`                                                                        | SUPPORT or the link's owner  |
+| Unfreeze a shop                               | `unfreezeMerchant`                                                                        | MANAGER                      |
+| Set one shop's daily limit                    | `setMerchantDailyLimit`                                                                   | MANAGER                      |
+| Confirm a face check                          | `confirmFace`                                                                             | FACE_CHECK                   |
+| Close a stuck fiat withdrawal                 | `adminAbortWithdrawal`, `adminForceSettle`, `adminForceUnwedge`, `adminForceAbandonWedge` | FINANCE                      |
+| Credit a completed sale that was missed       | `sweepStrandedBuy`                                                                        | anyone (see Recovery)        |
 
 ### The people
 
@@ -138,18 +138,18 @@ After 90 days without a break the Safe can move the shop's whole balance with `a
 
 They are checked in `validateOrder`, for counter orders and link orders.
 
-| Limit                                                       | At the start                                   | Who changes it                                                                  |
-| ----------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------- |
-| Sales a day for a shop without its own limit (`dailyLimit`) | 5                                              | Safe, `setDailyLimit`, inside the range                                         |
-| After the optional face check                               | 30, stored as the shop's own limit             | FACE_CHECK, `confirmFace`: once per shop, never lowers a limit |
-| A shop's own limit (`merchantDailyLimit`)                   | none                                           | MANAGER, `setMerchantDailyLimit`, up to the ceiling. 0 clears it                |
-| Ceiling for own limits (`merchantDailyCeiling`)             | 25                                             | Safe, `setMerchantDailyCeiling`                                                 |
-| Cap per sale (`perTxCap(currency)`)                         | 50 USDC for INR shops, 100 USDC for all others | Safe, `setPerTxCap`, inside the range. 0 goes back to the start value           |
-| Range (`limitBounds`)                                       | 1 to 30 sales a day, 1 to 100 USDC a sale      | Safe, `setLimitBounds`                                                          |
+| Limit                                                       | At the start                              | Who changes it                                                        |
+| ----------------------------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------- |
+| Sales a day for a shop without its own limit (`dailyLimit`) | 5                                         | Safe, `setDailyLimit`, inside the range                               |
+| After the optional face check                               | 30, stored as the shop's own limit        | FACE_CHECK, `confirmFace`: once per shop, never lowers a limit        |
+| A shop's own limit (`merchantDailyLimit`)                   | none                                      | MANAGER, `setMerchantDailyLimit`, up to the ceiling. 0 clears it      |
+| Ceiling for own limits (`merchantDailyCeiling`)             | 25                                        | Safe, `setMerchantDailyCeiling`                                       |
+| Cap per sale (`perTxCap(currency)`)                         | 50 USDC for INR, 100 USDC for all others  | Safe, `setPerTxCap`, inside the range. 0 goes back to the start value |
+| Range (`limitBounds`)                                       | 1 to 30 sales a day, 1 to 100 USDC a sale | Safe, `setLimitBounds`                                                |
 
 - The face check itself happens outside the contract. `confirmFace` only records the result. It refuses an address that is not a shop (`NotRegistered`), and it moves a shop that is still on an earlier version.
 - A day is a UTC day. `getDailyTxInfo(merchant)` gives today's counted sales and the limit that applies. Reserved link orders are not in that number.
-- The cap follows the currency the shop registered with, not the currency of the sale. `setPerTxCap` and `setLockPeriod` accept only a code in capital letters (`InvalidCurrency`), because a typing mistake would set a value that no shop ever uses.
+- The cap follows the currency of the sale, not the one the shop registered with. The Diamond passes the order's currency to `validateOrder` and accepts only a circle of that currency, so the customer really pays in it. A link's currency is fixed when it is made. `setPerTxCap` and `setLockPeriod` accept only a code in capital letters (`InvalidCurrency`), because a typing mistake would set a value that no shop ever uses.
 - Lowering the range works at once for `dailyLimit` and the caps. A shop's own limit, also the 30 from a face check, is held down only by the ceiling (`setMerchantDailyCeiling`), also at once. To lower the limit of every shop, change both.
 - The range cannot start above the ceiling for own limits. To raise the minimum above it, raise the ceiling first.
 - A counter sale counts when it is placed. A link order only reserves a place when it is placed, and counts when it is marked paid. A new link order needs `counted + reserved < limit`. A counter sale looks only at counted sales, so unpaid link orders never block the till.
@@ -183,7 +183,7 @@ The ending marks the version. Ids with this ending belong to V4 and are looked u
 | Field             | Meaning                                                                               |
 | ----------------- | ------------------------------------------------------------------------------------- |
 | `amount`          | 0: the customer types it. Otherwise the payment must match exactly. Not above the cap |
-| `currency`        | fixed for the link, letters A to Z                                                    |
+| `currency`        | fixed for the link, letters A to Z. Any currency p2p.me has. Decides cap and hold     |
 | `expiresAt`       | 0: never                                                                              |
 | `maxUses`         | how many payments the link takes. 0: no maximum                                       |
 | `encryptedConfig` | at most 1,024 bytes. Only emitted, not stored                                         |
@@ -217,6 +217,7 @@ Known limits:
 - A link that was revoked on V3 before it was copied reads as revoked here and cannot be paid.
 - `getMerchantLinks` lists links made here and links already copied. For the others, read V3's list too and drop doubles.
 - An order placed on V3 is finished on V3, through the V3 Router.
+- The maximum is the one of the link's currency here, and V3 used the one of the shop's registered currency. A link with a fixed amount above the maximum of its own currency stops working (`isLinkActive` is false), and the shop makes a new one.
 
 ### Shops from earlier versions
 
@@ -238,7 +239,11 @@ p2p.me sets the other rules: only an order that was cancelled after "I have paid
 
 ## Hold time
 
-Credited money is locked for the hold of the shop's registered currency. `settlementPeriod` is the default, 10 minutes at the start. `setLockPeriod(currency, seconds)` sets one currency, and 0 clears it. Both must be between 1 minute and 30 days. A change applies to new credits only.
+The money of a sale is locked for the hold of the currency it was paid in, whatever currency the shop registered with. So a shop or a website can take several currencies, and each payment waits as long as its own. The contract notes the currency when the order is placed. It stays the same when the sale completes late, comes back after a cancel, or is brought in with `sweepStrandedBuy`.
+
+Money that comes back from a withdrawal and is locked again (see Recovery) waits as long as the shop's registered currency, because it can come from many sales.
+
+`settlementPeriod` is the default, 10 minutes at the start. `setLockPeriod(currency, seconds)` sets one currency, and 0 clears it. Both must be between 1 minute and 30 days. A change applies to new credits only.
 
 The unlock time is rounded up to a step of `hold / 64 + 1` seconds. Money is never free early, and it is free at most one step later:
 
@@ -248,9 +253,9 @@ The unlock time is rounded up to a step of `hold / 64 + 1` seconds. Money is nev
 | 36 hours   | about 34 minutes |
 | 15 days    | about 5 h 38 min |
 
-Sales with the same unlock time share one entry in the shop's list (`getMerchantBuckets`). A new sale uses an entry again whose money is free, after moving that money to another free entry. So with one hold time the list has at most 66 entries, however many sales the shop makes. A withdrawal puts all free money into one entry. The list has no order, and an entry is not one sale.
+Sales with the same unlock time share one entry in the shop's list (`getMerchantBuckets`). A new sale uses an entry again whose money is free, after moving that money to another free entry. So with one hold time the list has at most 66 entries, however many sales the shop makes. A shop with several currencies has up to 65 locked entries for each different length of hold, not for each currency: with 15 days for INR and 36 hours for all others, at most 131 in total. A withdrawal puts all free money into one entry. The list has no order, and an entry is not one sale.
 
-Only many changes of the hold can bring the list to its cap of 256 entries. Even then a credit never fails. The new money joins the next later entry and waits a little longer. If there is no later one, it joins the last entry, and that entry waits as long as the new money. Money is never free early.
+Only many changes of the hold, or four or more different lengths at the same time, can bring the list to its cap of 256 entries. Even then a credit never fails. The new money joins the next later entry and waits a little longer. If there is no later one, it joins the last entry, and that entry waits as long as the new money. Money is never free early.
 
 `getMerchantBalance(merchant)` returns `(pending, available, totalDeposited, isFrozen)`.
 
@@ -290,7 +295,7 @@ A withdrawal never gives back more than was put into it, the amount plus the sel
 
 This works until everything that was put in is back (then `WithdrawalAlreadySettled`). It has to wait while the shop has another withdrawal open (`WithdrawalInFlight`), because that one's USDC lies on the same proxy.
 
-**A missed sale that is only partly there.** If a withdrawal ended while a missed sale lay on the same proxy, it may have taken part of the sale's USDC. The shop has that part in its balance already. `sweepStrandedBuy` then closes the sale for good with what is left. Do that only when the withdrawal's order is final at p2p.me. If its refund came afterwards, it would stay on the shop's proxy until FINANCE can collect it through a later withdrawal.
+**A missed sale that is only partly there.** If a withdrawal ended while a missed sale lay on the same proxy, it may have taken part of the sale's USDC. The shop has that part in its balance already, with the hold of that withdrawal instead of the hold of the sale's currency. `sweepStrandedBuy` then closes the sale for good with what is left. Do that only when the withdrawal's order is final at p2p.me. If its refund came afterwards, it would stay on the shop's proxy until FINANCE can collect it through a later withdrawal.
 
 A shop cannot start a dispute or an insurance claim about a fiat withdrawal itself. p2p.me accepts them only from the shop's proxy, and the integrator has no call for it.
 
@@ -351,6 +356,7 @@ A shop cannot start a dispute or an insurance claim about a fiat withdrawal itse
 | `acceptSuperAdmin`                                                                                                        | any address. The old super-admin stays an owner | contracts only. The old super-admin keeps nothing                              |
 | `getLink`, `isLinkActive`, `revokeLink`, `resetLinkStrikes`, `LinkRouter.linkAgent`                                       | own links                                       | V3's links too                                                                 |
 | `dailyLimit` at the start                                                                                                 | 25                                              | 5                                                                              |
+| `perTxCap`, `lockPeriod`                                                                                                  | by the shop's registered currency               | by the currency of the payment                                                 |
 | amount in `OrderCompleted` and `StrandedBuyRecovered`                                                                     | the whole sale                                  | after the fee                                                                  |
 | unlock time in `OrderCompleted`                                                                                           | exact                                           | rounded up                                                                     |
 | `getMerchantBuckets`                                                                                                      | about one entry per sale, oldest first          | shared entries, no order                                                       |
@@ -367,6 +373,7 @@ A shop cannot start a dispute or an insurance claim about a fiat withdrawal itse
 - Pass `TerminalPriceClient` as `client`. Any product id works.
 - On the withdraw page read `withdrawalsStoppedUntil()`, not `paused()`.
 - Show V3 balances and V3's links as well.
+- Show the cap and the hold of the currency that is chosen for the sale or the link, not of the shop's own one: `perTxCap(currency)`, `lockPeriod(currency)`. On V3 it is still the shop's own.
 - Call `sweepStrandedBuy` only while the whole sale is on the shop's proxy. If less is there, let support look first (see Recovery).
 
 **Relayer**
@@ -374,6 +381,7 @@ A shop cannot start a dispute or an insurance claim about a fiat withdrawal itse
 - The Router address is part of the EIP-712 domain, so customer signatures need the new address. Orders placed on V3 still need the V3 Router.
 - V3 links keep their wallet. Do not make a new wallet for them.
 - Staff checks that read `roleOf` must read `rolesOf`.
+- Check an amount against `perTxCap` of the link's currency. For V3 it is still that of the shop's registered currency.
 - Repair missed credits: if the Diamond says COMPLETED and there is no `OrderCompleted` here, call `sweepStrandedBuy(orderId)`. No right is needed.
 - Send enough gas with an order, best from an estimate. On a copy of Base Sepolia a link payment took 1.6 to 1.7 million gas. When a shop moves with its first payment, its whole record is copied in the same transaction: about 0.9 million gas more, and up to 1.3 million more with the longest texts.
 

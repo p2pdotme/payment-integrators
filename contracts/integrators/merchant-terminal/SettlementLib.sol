@@ -39,14 +39,17 @@ import { IOrderFlow } from "../../interfaces/IOrderFlow.sol";
  * Every sale is recorded inside the Diamond's completion call, so a credit has to be
  * cheap and may never fail, and it must not touch money that was credited before:
  *   1. unlock times sit on a grid of about 1/64 of the hold (the integrator's
- *      _unlockAt), so sales close together share a bucket and one hold needs at
- *      most 65 locked ones;
+ *      _unlockAt), so sales close together share a bucket and one length of hold
+ *      needs at most 65 locked ones. A merchant who sells in several currencies has
+ *      one such set per different length, not per currency: with two lengths (15
+ *      days for INR, 36 hours for all others) at most 130;
  *   2. a new sale reuses a bucket whose money is already free, after moving that
  *      money into another free bucket. So a credit reads one storage slot per
  *      bucket, changes at most two buckets and deletes nothing;
  *   3. withdrawals clean up (_compact), in the merchant's own transaction;
- *   4. only changing the hold again and again can still fill the list. Even then a
- *      credit is not refused: the amount joins a locked bucket (_joinLater).
+ *   4. only four or more lengths of hold at the same time, or changing the hold again
+ *      and again, can still fill the list. Even then a credit is not refused: the
+ *      amount joins a locked bucket (_joinLater).
  */
 library SettlementLib {
     error InsufficientAvailableBalance();

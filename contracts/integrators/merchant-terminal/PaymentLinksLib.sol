@@ -96,16 +96,6 @@ library PaymentLinksLib {
         bytes32 currency; //        slot 2 — pinned at creation
     }
 
-    /// @dev Integrator state that `create` depends on, read by the caller and
-    ///      passed in. A library cannot see `merchants`/`registered`/`perTxCap`
-    ///      on its own. `isActive` needs more of it (a merchant may not have moved
-    ///      here yet), so it takes the storage itself.
-    struct MerchantView {
-        bool registered;
-        bool frozen;
-        uint256 perTxCap; // keyed off the merchant's REGISTERED currency
-    }
-
     // ─── Errors ───────────────────────────────────────────────────────
 
     error LinkExists();
@@ -291,7 +281,7 @@ library PaymentLinksLib {
      * @param salt Makes the id, together with the caller's address
      *        (computeLinkId). One salt works once per merchant.
      * @param amount Total in USDC (6dp). 0 = customer-entered, bounded at pay
-     *        time by the merchant's per-tx cap.
+     *        time by the currency's per-tx cap.
      * @param maxUses How many SUCCESSFUL payments this link may take. 0 =
      *        unlimited. A cancelled order gives its use back, at once or through the
      *        integrator's releaseLinkClaim if it was marked paid.
@@ -299,19 +289,22 @@ library PaymentLinksLib {
     function create(
         mapping(bytes32 => PaymentLink) storage links,
         mapping(address => bytes32[]) storage ownerLinks,
+        mapping(address => MerchantTypes.Merchant) storage merchants,
+        mapping(address => bool) storage registered,
+        mapping(bytes32 => uint256) storage capOverrides,
+        MerchantTypes.LimitBounds storage bounds,
         uint256 salt,
         uint96 amount,
         bytes32 currency,
         uint64 expiresAt,
         uint32 maxUses,
-        MerchantView memory mv,
         bytes calldata encryptedConfig
     ) public returns (bytes32 linkId) {
-        if (!mv.registered) revert NotRegistered();
+        if (!registered[msg.sender]) revert NotRegistered();
         // A frozen merchant cannot be paid (validateOrder blocks it), so letting
         // them mint links would only produce ones that fail in front of a
         // customer. Keeps the freeze switch meaning the same thing everywhere.
-        if (mv.frozen) revert MerchantIsFrozen();
+        if (merchants[msg.sender].isFrozen) revert MerchantIsFrozen();
         linkId = computeLinkId(msg.sender, bytes32(salt));
         if (links[linkId].owner != address(0)) revert LinkExists();
         if (!_isCurrencyCode(currency)) revert InvalidCurrency();
@@ -321,10 +314,12 @@ library PaymentLinksLib {
         // A fixed amount above the per-tx cap would create a link that always
         // reverts at PAY time — in front of the customer, with the merchant
         // absent. Fail here instead, where the merchant can see and fix it.
-        // The cap is keyed off the merchant's REGISTERED currency because that
-        // is what `validateOrder` enforces at pay time (an INR merchant keeps
-        // their INR cap even on a BRL link).
-        if (amount != 0 && uint256(amount) > mv.perTxCap) revert ExceedsPerTxCap();
+        // The cap is the one of the LINK's currency, as `validateOrder` enforces it
+        // at pay time.
+        if (
+            amount != 0 &&
+            uint256(amount) > MerchantRegistryLib.capOf(capOverrides, bounds, currency)
+        ) revert ExceedsPerTxCap();
 
         links[linkId] = PaymentLink({
             owner: msg.sender,
@@ -447,21 +442,17 @@ library PaymentLinksLib {
         if (link.expiresAt != 0 && block.timestamp > link.expiresAt) return false;
         if (link.maxUses != 0 && link.uses >= link.maxUses) return false;
 
-        MerchantTypes.Merchant storage m = merchants[link.owner];
-        if (m.isFrozen) return false; // also when frozen here ahead of the move
-        bytes32 currency = m.currency;
+        if (merchants[link.owner].isFrozen) return false; // also when frozen here ahead of the move
         if (!registered[link.owner]) {
             // Not moved yet, so the link came from the previous integrator.
             bool known;
             bool frozen;
-            (, , currency, known, frozen, ) = IPreviousIntegrator(previous[0]).getMerchantInfo(
-                link.owner
-            );
+            (, , , known, frozen, ) = IPreviousIntegrator(previous[0]).getMerchantInfo(link.owner);
             if (!known || frozen) return false;
         }
         return
             link.amount == 0 ||
-            uint256(link.amount) <= MerchantRegistryLib.capOf(capOverrides, bounds, currency);
+            uint256(link.amount) <= MerchantRegistryLib.capOf(capOverrides, bounds, link.currency);
     }
 
     // ─── Pay-time guard ───────────────────────────────────────────────
@@ -490,7 +481,7 @@ library PaymentLinksLib {
 
         fixedAmount = link.amount;
         // A fixed-amount link must match EXACTLY. A variable link (amount == 0)
-        // is bounded by the merchant's per-tx cap in validateOrder.
+        // is bounded by the currency's per-tx cap in validateOrder.
         if (fixedAmount != 0 && total != uint256(fixedAmount)) revert LinkAmountMismatch();
 
         unchecked {

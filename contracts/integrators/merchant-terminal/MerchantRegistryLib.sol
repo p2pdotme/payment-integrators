@@ -236,8 +236,9 @@ library MerchantRegistryLib {
      *      already guarantees this; without the same check here,
      *      `registerMerchantRaw` could smuggle "INR\0<junk>": it displays as
      *      "INR" via fromCurrency but fails the `== bytes32("INR")` compare in
-     *      perTxCap, self-granting the 100 USDC default cap instead of INR's 50
-     *      (and dodging any admin setPerTxCap("INR") override).
+     *      perTxCap and has no setLockPeriod("INR") override. Sales follow the
+     *      currency of the payment, but a withdrawal that comes back is held by the
+     *      registered one, so it still has to be the real code.
      *
      *      NOTE what is NOT checked here: `encPayoutId` being non-empty. It used
      *      to be required at registration. It is now optional — see

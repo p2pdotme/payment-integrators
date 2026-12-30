@@ -47,7 +47,7 @@ import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
  *         re-credits the merchant so no funds are stranded.
  *
  *         Limits enforced in validateOrder: a per-transaction cap of 50 USDC for
- *         INR merchants / 100 USDC default (perTxCap, tunable via setPerTxCap) and
+ *         payments in INR / 100 USDC default (perTxCap, tunable via setPerTxCap) and
  *         a number of orders per merchant per UTC day: 5 to start with, 25 once the
  *         owner passed a face check (confirmFace), or the merchant's own number
  *         (setMerchantDailyLimit). A fiat withdrawal is a SELL order of the
@@ -345,12 +345,12 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     address public immutable proxyImpl;
 
     // ─── Constants ────────────────────────────────────────────────────
-    /// @dev Per-transaction cap depends on the merchant's REGISTERED currency: India
-    ///      (INR) is capped lower than other markets. `perTxCap(currency)` resolves it.
+    /// @dev The per-transaction cap depends on the currency of the PAYMENT: rupees
+    ///      (INR) are capped lower than the others. `perTxCap(currency)` resolves it.
     ///      PER_TX_CAP is kept as the INR cap for source compatibility.
     uint256 internal constant PER_TX_CAP = MerchantRegistryLib.PER_TX_CAP_INR; // INR: 50 USDC
-    uint256 internal constant PER_TX_CAP_INR = MerchantRegistryLib.PER_TX_CAP_INR; // India: 50 USDC
-    uint256 internal constant PER_TX_CAP_DEFAULT = MerchantRegistryLib.PER_TX_CAP_DEFAULT; // other markets: 100 USDC
+    uint256 internal constant PER_TX_CAP_INR = MerchantRegistryLib.PER_TX_CAP_INR; // INR: 50 USDC
+    uint256 internal constant PER_TX_CAP_DEFAULT = MerchantRegistryLib.PER_TX_CAP_DEFAULT; // others: 100 USDC
     /// @dev Orders a day for a merchant with no limit of their own. The LIVE number
     ///      is the mutable `dailyLimit` below (setDailyLimit), which starts at this.
     uint256 internal constant START_DAILY_LIMIT = 25;
@@ -459,6 +459,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     /// @notice BUY order id => the fee it was PLACED under. A later setFee never
     ///         changes an order that already exists, nor money already credited.
     mapping(uint256 => uint256) public orderFeeBps;
+    /// @dev BUY order id => the currency the customer pays it in. The hold of the
+    ///      money it brings in follows this (_creditSale).
+    mapping(uint256 => bytes32) internal orderCurrency;
 
     mapping(address => MerchantTypes.Merchant) public merchants;
     mapping(address => bool) public registered;
@@ -558,7 +561,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         `settlementPeriod`). Lets each country hold funds for a different
     ///         duration (e.g. INR 10 min, BRL 30 min) entirely from the dashboard —
     ///         onboarding or re-tuning a country never needs a contract change.
-    ///         Resolved per merchant via `lockPeriod(currency)`.
+    ///         Resolved per payment via `lockPeriod(currency)`.
     mapping(bytes32 => uint256) internal lockPeriodOverride;
 
     /// @notice Live daily order limit of every merchant without a limit of their own
@@ -967,11 +970,12 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
 
     // ─── IP2PIntegrator ───────────────────────────────────────────────
 
-    /// @notice Per-transaction USDC cap for a merchant's REGISTERED currency. If the Safe
-    ///         has set an override for this currency, that wins; otherwise India
-    ///         (INR) is 50 USDC and every other market is 100 USDC. This means a
-    ///         NEW country works with no contract change: it gets 100 USDC by
-    ///         default, or any amount set via setPerTxCap — never a redeploy.
+    /// @notice Per-transaction USDC cap for a payment in `currency`, whatever currency
+    ///         the merchant registered with. If the Safe has set an override for this
+    ///         currency, that wins; otherwise INR is 50 USDC and every other currency
+    ///         is 100 USDC. This means a NEW country works with no contract change:
+    ///         it gets 100 USDC by default, or any amount set via setPerTxCap — never
+    ///         a redeploy.
     ///         View (reads the override mapping), so the UI can preview it.
     ///         Always inside the super-admin's [minCap, maxCap]: narrowing the
     ///         range takes effect at once for defaults and existing overrides.
@@ -982,26 +986,27 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     /// @notice Settlement lock (seconds) for a given currency. A per-currency
     ///         override wins; otherwise the global `settlementPeriod` applies. This
     ///         is how funds' hold time is tuned per country from the dashboard with
-    ///         no redeploy. View, so the UI can preview the hold. A merchant's lock
-    ///         keys off their REGISTERED currency, and the time a credit is actually
-    ///         free is rounded up a little (see _unlockAt).
+    ///         no redeploy. View, so the UI can preview the hold. A sale is held by the
+    ///         currency it was PAID in, whatever currency the merchant registered with.
+    ///         The time a credit is actually free is rounded up a little (_unlockAt).
     function lockPeriod(bytes32 currency) public view returns (uint256) {
         uint256 ov = lockPeriodOverride[currency];
         return ov != 0 ? ov : settlementPeriod;
     }
 
-    /// @dev When money credited to `m` NOW becomes free: the hold of the merchant's
-    ///      registered currency, rounded UP to the next step of hold/64 + 1 seconds.
-    ///      Single source of truth for every locked credit (deposits AND
-    ///      re-credits), and for the time the events report.
+    /// @dev When money credited NOW becomes free: the hold of `currency`, rounded UP to
+    ///      the next step of hold/64 + 1 seconds. Single source of truth for every
+    ///      locked credit, and for the time the events report. A sale passes the
+    ///      currency it was paid in. A re-credit (a withdrawal that came back) passes
+    ///      the merchant's registered one: that money can come from many sales.
     ///
     ///      The rounding is what keeps a merchant's list of locked amounts short: at
-    ///      most 65 for one hold, however many sales they make (SettlementLib, "THE
-    ///      LIST OF BUCKETS"). It never frees money early, and adds at most one step:
-    ///      10 seconds on a 10-minute hold, 34 minutes on 36 hours, 5 h 38 min on 15
-    ///      days.
-    function _unlockAt(MerchantTypes.Merchant storage m) private view returns (uint256 t) {
-        uint256 hold = lockPeriod(m.currency);
+    ///      most 65 for one length of hold, however many sales they make (SettlementLib,
+    ///      "THE LIST OF BUCKETS"). It never frees money early, and adds at most one
+    ///      step: 10 seconds on a 10-minute hold, 34 minutes on 36 hours, 5 h 38 min on
+    ///      15 days.
+    function _unlockAt(bytes32 currency) private view returns (uint256 t) {
+        uint256 hold = lockPeriod(currency);
         uint256 step = hold / 64 + 1;
         t = block.timestamp + hold + step - 1;
         // Rounding, not a random number:
@@ -1012,7 +1017,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     function validateOrder(
         address user,
         uint256 amount,
-        bytes32 /* currency */ // cap keys off the merchant's REGISTERED currency, not this (audit MED)
+        bytes32 currency
     ) external onlyDiamond returns (bool allowed) {
         // order.user is one of our own proxies in TWO different situations now,
         // and they must not be treated the same:
@@ -1046,13 +1051,12 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         bool isLinkOrder = proxyOwner != address(0);
 
         MerchantTypes.Merchant storage m = _activeMerchant(subject);
-        // Per-tx cap keys off the merchant's REGISTERED currency, NOT the
-        // caller-supplied order currency — otherwise an INR merchant (50 USDC
-        // cap) could pass currency="BRL" to unlock the 100 USDC default and
-        // double their per-tx limit at will (audit MED). The cap reflects the
-        // merchant's market (India 50 / others 100), which is a property of the
-        // account, not of an individual sale's currency.
-        if (amount > perTxCap(m.currency)) revert ExceedsPerTxCap();
+        // The cap is the one of the currency the customer pays in, and so is the
+        // hold (_creditSale): both belong to the payment method, not to where the
+        // merchant signed up. The currency given here is the real one: the Diamond only
+        // takes a circle of the order's currency, so the customer really pays in it, and
+        // a link's currency is fixed.
+        if (amount > perTxCap(currency)) revert ExceedsPerTxCap();
 
         _rollDay(m);
         // The merchant's own limit if they have one, else the global one.
@@ -1137,6 +1141,11 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///      from a balance, a withdrawal or a refund, and a sale credited late looks
     ///      the same to everyone who follows OrderCompleted.
     ///
+    ///      The hold is the one of the currency the order was PLACED in, also when it
+    ///      completes late or after a cancellation. Every order placed here has one; the
+    ///      merchant's registered currency only stands in for a missing one, so no sale
+    ///      can fall through to a currency nobody set a hold for.
+    ///
     ///      The rate is the one the order was PLACED under. The fee is rounded down,
     ///      in the merchant's favour, and is not sent anywhere: it stays here above
     ///      `totalOwed`, where the Safe collects it with skimExcess.
@@ -1152,7 +1161,8 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         credited = gross - fee;
 
         MerchantTypes.Merchant storage m = merchants[merchant];
-        uint256 unlockAt = _unlockAt(m);
+        bytes32 currency = orderCurrency[orderId];
+        uint256 unlockAt = _unlockAt(currency == 0 ? m.currency : currency);
         _creditBucket(m, credited, unlockAt);
         m.totalDeposited += credited;
         emit OrderCompleted(orderId, merchant, credited, unlockAt);
@@ -1294,6 +1304,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // stale cross-day cancellation can't decrement a different day's count.
         orderToMerchant[orderId] = merchant;
         orderPlacementDay[orderId] = block.timestamp / 86400;
+        orderCurrency[orderId] = currency; // decides the hold (_creditSale)
         // Pin the fee now: whatever the Safe sets later, this order keeps it.
         uint256 bps = feeBps[merchant];
         if (bps != 0) orderFeeBps[orderId] = bps;
@@ -1314,9 +1325,10 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     /// @param salt Any number this merchant has not used before; the app picks a
     ///        random one.
     /// @param amount Total in USDC (6dp). 0 = customer-entered, bounded at pay
-    ///        time by the merchant's per-tx cap.
+    ///        time by the currency's per-tx cap.
     /// @param currency Pinned here so a compromised relayer cannot place the link's
-    ///        orders in another currency later.
+    ///        orders in another currency later. Any currency p2p.me has, not only the
+    ///        one the merchant registered with: it decides the cap and the hold.
     /// @param expiresAt Unix seconds; 0 = never expires.
     /// @param maxUses How many SUCCESSFUL payments this link accepts. 0 =
     ///        unlimited. A cancelled order gives its use back: at once, or through
@@ -1337,12 +1349,15 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
             PaymentLinksLib.create(
                 links,
                 merchantLinkIds,
+                merchants,
+                registered,
+                perTxCapOverride,
+                limitBounds,
                 salt,
                 amount,
                 currency,
                 expiresAt,
                 maxUses,
-                _merchantView(msg.sender),
                 encryptedConfig
             );
     }
@@ -1408,22 +1423,6 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
             linkId,
             _has(msg.sender, SUPPORT)
         );
-    }
-
-    /// @dev The merchant-side facts that creating a link needs, read once and handed
-    ///      to the library (isLinkActive hands over the storage itself instead).
-    ///      The cap is keyed off the merchant's REGISTERED currency, matching
-    ///      what `validateOrder` enforces at pay time (audit MED).
-    function _merchantView(
-        address merchant
-    ) internal view returns (PaymentLinksLib.MerchantView memory) {
-        MerchantTypes.Merchant storage m = merchants[merchant];
-        return
-            PaymentLinksLib.MerchantView({
-                registered: registered[merchant],
-                frozen: m.isFrozen,
-                perTxCap: perTxCap(m.currency)
-            });
     }
 
     /// @notice Place an order against a link on the merchant's behalf.
@@ -2054,7 +2053,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         uint256 recredit = _recoverWithdrawal(
             w,
             m,
-            (w.upiDelivered || m.isFrozen) ? _unlockAt(m) : block.timestamp - 1,
+            (w.upiDelivered || m.isFrozen) ? _unlockAt(m.currency) : block.timestamp - 1,
             false
         );
 
@@ -2087,7 +2086,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         _releaseSlot(w, m);
 
         // A zero recredit credits nothing (SettlementLib.creditBucket no-ops on 0).
-        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), true);
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m.currency), true);
         // #4: emit unconditionally — the clean (proxy-empty) COMPLETED case still
         // flips w.settled and frees the in-flight slot, a state change the backend
         // must be able to observe. recredit is 0 on the clean path.
@@ -2375,8 +2374,9 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///
     ///      Below the cap a proxy cannot tell a refund from a sale stranded there. If
     ///      a stranded sale lies next to a cancelled or stuck payout, that money may
-    ///      come back here: the merchant has it either way, but without the sale's fee
-    ///      and without OrderCompleted.
+    ///      come back here: the merchant has it either way, but with `unlockAt` instead
+    ///      of the hold of the sale's currency, without its fee and without
+    ///      OrderCompleted.
     function _recoverWithdrawal(
         PendingWithdrawal storage w,
         MerchantTypes.Merchant storage m,
@@ -2420,7 +2420,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         the team onboard a NEW country and tune its cap with one Safe
     ///         transaction: no contract change, no redeploy. Pass cap = 0 to
     ///         clear the override and fall back to the INR/default rule.
-    /// @param currency The merchants' registered currency (bytes32, e.g. bytes32("MXN")).
+    /// @param currency The currency customers pay in (bytes32, e.g. bytes32("MXN")).
     /// @param cap      Per-tx cap in USDC 6-decimals (e.g. 75 * 1e6). 0 = clear.
     ///                 Otherwise must be within limitBounds [minCap, maxCap].
     /// @dev Safe only, like setDailyLimit: it applies to every merchant at once.
@@ -2542,7 +2542,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
     ///         non-zero period must fall within [MIN,MAX]_SETTLEMENT_PERIOD.
     ///
     ///         Applies to NEW credits only; existing buckets keep their timestamp.
-    /// @param currency The offramp currency (bytes32, e.g. bytes32("BRL")), capital
+    /// @param currency The currency customers pay in (bytes32, e.g. bytes32("BRL")), capital
     ///        letters only: "brl" would be another currency, and nobody's.
     /// @param period   Lock in seconds, or 0 to clear the override.
     function setLockPeriod(bytes32 currency, uint256 period) external onlySuperAdmin {
@@ -2752,7 +2752,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // incident tool runs) is left for its own recovery path instead of being
         // absorbed into unattributed surplus. Re-locked under a fresh settlement
         // window — a frozen merchant shouldn't get instantly-available funds back.
-        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), false);
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m.currency), false);
 
         emit WithdrawalReconciled(w.merchant, orderId, recredit);
     }
@@ -2785,7 +2785,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // M-1 (admin path): capped sweep. What is above this order's cap stays on
         // the shared proxy for its own recovery path (sweep == credit).
         // Re-locked under a fresh settlement window (the order had reached PAID).
-        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), false);
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m.currency), false);
 
         emit WithdrawalReconciled(w.merchant, orderId, recredit);
     }
@@ -2839,7 +2839,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // `returned` up to what was put in (amount + feeAdvanced), and what the cap
         // leaves out is SURPLUS above that, which was never this order's to credit
         // anyway.
-        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), false);
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m.currency), false);
 
         // AUDIT FIX #10: only finalise (settle + free the slot) when the FULL refund
         // has already landed and been re-credited — then nothing more is owed back
@@ -2902,7 +2902,7 @@ contract MerchantTerminalIntegrator is IP2PIntegrator {
         // M-1 (admin path): capped sweep (fiat delivered → no refund → recredit ≈ 0).
         // If a sale is stranded on the same proxy, its USDC comes back here up to this
         // order's cap, and the rest stays for sweepStrandedBuy (_recoverWithdrawal).
-        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m), false);
+        uint256 recredit = _recoverWithdrawal(w, m, _unlockAt(m.currency), false);
 
         emit WithdrawalReconciled(w.merchant, orderId, recredit);
     }
