@@ -209,11 +209,11 @@ async function place(w: World, who: SignerWithAddress, amount: bigint, currency 
 }
 
 /** A customer opens a payment link: the Router places the order. */
-async function placeByLink(w: World, linkId: string, amount: bigint) {
+async function placeByLink(w: World, linkId: string, amount: bigint, currency = INR) {
   const id: bigint = await w.diamond.nextOrderId();
   await w.integrator
     .connect(w.relayer)
-    .relayerPlaceOrder(linkId, w.client.target, 1, amount, INR, 1, PK, GAS);
+    .relayerPlaceOrder(linkId, w.client.target, 1, amount, currency, 1, PK, GAS);
   return id;
 }
 
@@ -324,15 +324,167 @@ describe("Merchant terminal: the money", function () {
         });
       }
     }
+  });
 
-    story("the hold is that of the shop's own currency, not of the order's", async (w) => {
-      await w.integrator.setLockPeriod(INR, 36n * HOUR);
-      await w.integrator.setLockPeriod(BRL, MINUTE);
-      const sale = await complete(w, await place(w, w.shop, usd(5), BRL));
-      expect(sale.unlock).to.equal(unlockOf(sale.at, 36n * HOUR));
-      const brazil = await sell(w, w.other, usd(5));
-      expect(brazil.unlock).to.equal(unlockOf(brazil.at, MINUTE));
-    });
+  // ─── 1b ────────────────────────────────────────────────────────────────
+
+  describe("1b. a shop that sells in several currencies", function () {
+    const LONG = 15n * DAY; // INR
+    const SHORT = 36n * HOUR; // BRL
+    async function twoHolds() {
+      const w = await world();
+      await w.integrator.setLockPeriod(INR, LONG);
+      await w.integrator.setLockPeriod(BRL, SHORT);
+      return w;
+    }
+    const link = async (w: World, who: SignerWithAddress, salt: number, currency: string) => {
+      await w.integrator.connect(who).createLink(salt, 0, currency, 0, 0, "0x");
+      return linkIdOf(who.address, salt);
+    };
+
+    story(
+      "each sale waits as long as the currency it was paid in, in every shop, at the counter and by link",
+      async (w) => {
+        for (const who of [w.shop, w.other]) {
+          for (const [salt, currency, hold] of [
+            [1, INR, LONG],
+            [2, BRL, SHORT],
+          ] as const) {
+            const counter = await complete(w, await place(w, who, usd(5), currency));
+            expect(counter.unlock).to.equal(unlockOf(counter.at, hold));
+
+            const id = await placeByLink(w, await link(w, who, salt, currency), usd(6), currency);
+            await w.diamond.simulateOrderAccepted(id);
+            await w.integrator
+              .connect(w.relayer)
+              .relayerMarkPaid(await linkIdOf(who.address, salt), id);
+            const online = await complete(w, id);
+            expect(online.unlock).to.equal(unlockOf(online.at, hold));
+          }
+        }
+      },
+      twoHolds
+    );
+
+    story(
+      "one shop, two currencies: the short one comes free alone, the long one to the second",
+      async (w) => {
+        const long = await complete(w, await place(w, w.other, usd(90), INR));
+        const short = await complete(w, await place(w, w.other, usd(200), BRL));
+        const shop = w.integrator.connect(w.other);
+
+        await nextAt(short.unlock);
+        await expect(shop.withdrawUSDC(1, GAS)).to.be.revertedWithCustomError(
+          w.integrator,
+          "InsufficientAvailableBalance"
+        );
+        await time.increaseTo(short.unlock + 1n);
+        expect(await money(w, w.other)).to.deep.equal({ locked: usd(90), free: usd(200) });
+        await expect(shop.withdrawUSDC(usd(200) + 1n, GAS)).to.be.revertedWithCustomError(
+          w.integrator,
+          "InsufficientAvailableBalance"
+        );
+        await shop.withdrawUSDC(usd(200));
+
+        await nextAt(long.unlock);
+        await expect(shop.withdrawUSDC(1, GAS)).to.be.revertedWithCustomError(
+          w.integrator,
+          "InsufficientAvailableBalance"
+        );
+        await nextAt(long.unlock + 1n);
+        await shop.withdrawUSDC(usd(90), GAS);
+        expect(await w.usdc.balanceOf(w.other.address)).to.equal(usd(290));
+      },
+      twoHolds
+    );
+
+    story(
+      "a link cannot be paid in another currency than its own to change the hold",
+      async (w) => {
+        const id = await link(w, w.other, 1, INR);
+        await expect(placeByLink(w, id, usd(5), BRL)).to.be.revertedWithCustomError(
+          w.integrator,
+          "InvalidCurrency"
+        );
+      },
+      twoHolds
+    );
+
+    story(
+      "a currency nobody set a hold for waits as long as the general rule says",
+      async (w) => {
+        await w.integrator.setSettlementPeriod(7n * HOUR);
+        const ars = ethers.encodeBytes32String("ARS");
+        const sale = await complete(w, await place(w, w.other, usd(5), ars));
+        expect(sale.unlock).to.equal(unlockOf(sale.at, 7n * HOUR));
+      },
+      twoHolds
+    );
+
+    story(
+      "cancelled and completed later, or brought in by hand: still the currency it was paid in",
+      async (w) => {
+        const late = await place(w, w.other, usd(5), INR);
+        await w.diamond.simulateOrderCancelled(late, GAS);
+        const back = await complete(w, late);
+        expect(back.unlock).to.equal(unlockOf(back.at, LONG));
+
+        const stranded = await place(w, w.other, usd(6), INR);
+        await completeButCallbackFails(w, stranded);
+        const swept = await eventsOf(w, w.integrator.sweepStrandedBuy(stranded));
+        expect(swept.named("OrderCompleted")[0].unlockTimestamp).to.equal(unlockOf(swept.at, LONG));
+      },
+      twoHolds
+    );
+
+    story(
+      "a payout that comes back locked waits as long as the shop's own currency",
+      async (w) => {
+        // Paid in INR, and free. The payout can hold money of many sales, so there is no
+        // single payment whose currency could decide.
+        const sale = await complete(w, await place(w, w.other, usd(9), INR));
+        await time.increaseTo(sale.unlock + 1n);
+        const payout: bigint = await w.diamond.nextOrderId();
+        await w.integrator.connect(w.other).withdrawFiat(usd(9), 1, PK, "");
+        await w.diamond.cancelSellOrder(payout);
+        await w.integrator.freezeMerchant(w.other.address);
+        const { at } = await eventsOf(w, w.integrator.reconcileWithdrawal(payout));
+        const list = (await buckets(w, w.other)).filter(([amount]) => amount !== 0n);
+        expect(list).to.deep.equal([[usd(9), unlockOf(at, SHORT)]]);
+      },
+      twoHolds
+    );
+
+    story(
+      "the longest list: 65 locked amounts for each length of hold, and one free",
+      async (w) => {
+        const ledger = new Ledger();
+        const sale = async (currency: string, hold: bigint) => {
+          const made = await complete(w, await place(w, w.shop, usd(1), currency));
+          ledger.add(made.amount, unlockOf(made.at, hold));
+          return checkList(w, w.shop, ledger);
+        };
+        let longest = 0;
+        const track = ({ list, locked }: { list: Bucket[]; locked: Bucket[] }) => {
+          longest = Math.max(longest, locked.length);
+          expect(locked.length).to.be.at.most(130);
+          expect(list.length).to.be.at.most(131);
+        };
+        // INR in every step of its hold for 15 days, then both: BRL in every step of its
+        // own, which is ten times shorter, and INR whenever its next step begins.
+        for (let n = 0; n < 65; n++) {
+          track(await sale(INR, LONG));
+          await time.increase(stepOf(LONG));
+        }
+        for (let n = 0; n < 90; n++) {
+          track(await sale(BRL, SHORT));
+          if (n % 9 === 0) track(await sale(INR, LONG));
+          await time.increase(stepOf(SHORT));
+        }
+        expect(longest, "both lists were really full").to.be.at.least(127);
+      },
+      twoHolds
+    );
   });
 
   // ─── 2 ─────────────────────────────────────────────────────────────────

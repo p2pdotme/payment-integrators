@@ -152,7 +152,7 @@ library MerchantImportLib {
 
     /// @dev Lowercase a-z → A-Z, so a record imported from an integrator that
     ///      predates the uppercase rule ("inr") lands as "INR" and gets INR's
-    ///      cap. Anything else is left as it was.
+    ///      hold for a withdrawal that comes back. Anything else is left as it was.
     function _upper(bytes32 c) private pure returns (bytes32 out) {
         bytes memory b = abi.encodePacked(c);
         for (uint256 i = 0; i < 32; i++) {

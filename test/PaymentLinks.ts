@@ -292,21 +292,22 @@ describe("MerchantTerminalIntegrator — payment links", function () {
       await expect(createLink(merchant1, SALT_B, 0n)).to.emit(integrator, "LinkCreated");
     });
 
-    it("keys the cap off the merchant's REGISTERED currency, matching validateOrder", async function () {
-      // merchant1 is registered in INR. A cross-currency link must still be
-      // checked against the INR cap, because that is what validateOrder
-      // enforces at pay time. Keying off the link's own currency would let a
-      // merchant create a link that passes creation and then reverts in front
-      // of a customer — the exact failure this check exists to prevent.
-      await integrator.setPerTxCap(INR, USDC(20)); // registered currency
-      await integrator.setPerTxCap(BRL, USDC(100)); // link currency, generous (100 = the ceiling)
+    it("keys the cap off the LINK's currency, matching validateOrder", async function () {
+      // merchant1 is registered in INR. A link in another currency is checked
+      // against that currency's cap, because that is what validateOrder enforces
+      // at pay time. Keying off anything else would let a merchant create a link
+      // that passes creation and then reverts in front of a customer — the exact
+      // failure this check exists to prevent.
+      await integrator.setPerTxCap(INR, USDC(100)); // registered currency, generous
+      await integrator.setPerTxCap(BRL, linkAmount(2)); // link currency
 
-      // 100 USDC is under the BRL cap but way over the INR one.
+      // Under the INR cap, but over the BRL one.
       await expect(
-        createLink(merchant1, SALT_A, USDC(100), { currency: BRL })
+        createLink(merchant1, SALT_A, linkAmount(3), { currency: BRL })
       ).to.be.revertedWithCustomError(integrator, "ExceedsPerTxCap");
+      await createLink(merchant1, SALT_A, linkAmount(3)); // the same amount in INR is fine
 
-      // Within the INR cap, the cross-currency link is fine and really pays.
+      // At the BRL cap exactly the link is made, and it really pays.
       await createLink(merchant1, SALT_B, linkAmount(2), { currency: BRL });
       await expect(payLink(LINK_B, 2, BRL)).to.emit(integrator, "LinkOrderPlaced");
     });

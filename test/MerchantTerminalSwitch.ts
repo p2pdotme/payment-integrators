@@ -775,16 +775,22 @@ describe("Merchant terminal: links, and the change from V3 to V4", function () {
         expect(await money(v4, shop2)).to.deep.equal([USDC(400), 0n, USDC(400)]);
       });
 
-      it("the limit per sale follows the shop's currency, also while V4 has to ask V3 for it", async function () {
+      it("the limit per sale follows the link's currency, whatever currency the shop has", async function () {
         await v3.setPerTxCap(INR, USDC(80));
-        const link = await oldLink({ amount: USDC(60), currency: BRL }); // an INR shop
-        expect(await v3.isLinkActive(link)).to.equal(true);
-        // INR's 50, not BRL's 100: the link's own currency does not lift it.
-        expect(await v4.isLinkActive(link)).to.equal(false);
-        await expectRefusedInside(
-          sendPlace(v4Router, link, USDC(60), { currency: BRL }),
-          "ExceedsPerTxCap"
-        );
+        const reais = await oldLink({ amount: USDC(60), currency: BRL }); // an INR shop
+        const rupees = await oldLink({ amount: USDC(60), currency: INR, by: shop2 }); // a BRL shop
+        expect(await v3.isLinkActive(reais)).to.equal(true);
+        expect(await v3.isLinkActive(rupees)).to.equal(true);
+
+        // BRL's 100 for the first, INR's 50 for the second. The same answer while the shops
+        // have not moved, and after they have.
+        for (const moved of [false, true]) {
+          if (moved) for (const who of [shop, shop2]) await v4.importMerchant(who.address);
+          expect(await v4.isLinkActive(reais)).to.equal(true);
+          expect(await v4.isLinkActive(rupees)).to.equal(false);
+          await expectRefusedInside(sendPlace(v4Router, rupees, USDC(60)), "ExceedsPerTxCap");
+        }
+        await pay(v4Router, reais, USDC(60), { currency: BRL });
       });
 
       it("another currency than the shop's: payable in exactly that currency", async function () {

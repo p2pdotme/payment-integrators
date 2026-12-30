@@ -98,10 +98,14 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     return ethers.getSigner(diamondAddr);
   }
 
-  async function placeOrder(merchant: SignerWithAddress, quantity = 1): Promise<bigint> {
+  async function placeOrder(
+    merchant: SignerWithAddress,
+    quantity = 1,
+    currency = INR
+  ): Promise<bigint> {
     const tx = await integrator
       .connect(merchant)
-      .userPlaceOrder(await erc721Client.getAddress(), PRODUCT_ID, quantity, INR, 1, "");
+      .userPlaceOrder(await erc721Client.getAddress(), PRODUCT_ID, quantity, currency, 1, "");
     await tx.wait();
     const events = await integrator.queryFilter(integrator.filters.OrderPlaced());
     return events[events.length - 1].args.orderId;
@@ -408,9 +412,9 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
 
   // ─── 3 + 4 + 5: validateOrder limits ──────────────────────────────
 
-  it("3. per-tx cap keys off the REGISTERED currency (no bypass via order currency)", async function () {
+  it("3. per-tx cap follows the currency of the PAYMENT, the same for every merchant", async function () {
     const BRL = ethers.encodeBytes32String("BRL");
-    // INR merchant → 50 cap on EVERY order, regardless of the order currency.
+    // An INR merchant: 50 for a payment in INR, 100 for one in BRL.
     await integrator.connect(merchant1).registerMerchant(UPI_1, "Shop One", INR_CODE, SECTOR);
     const diamond = await diamondSigner();
     expect(await integrator.perTxCap(INR)).to.equal(USDC(50));
@@ -419,13 +423,15 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     await expect(
       integrator.connect(diamond).validateOrder(merchant1.address, USDC(51), INR)
     ).to.be.revertedWithCustomError(integrator, "ExceedsPerTxCap");
-    // BYPASS CLOSED: passing BRL as the order currency does NOT lift an INR
-    // merchant to the 100 cap — 51 still reverts because m.currency is INR.
+    // Not a way around INR's 50: the Diamond hands over the order's own currency and
+    // only takes a circle of that currency, so this customer really pays in BRL.
+    await expect(integrator.connect(diamond).validateOrder(merchant1.address, USDC(100), BRL)).to
+      .not.be.reverted;
     await expect(
-      integrator.connect(diamond).validateOrder(merchant1.address, USDC(51), BRL)
+      integrator.connect(diamond).validateOrder(merchant1.address, USDC(101), BRL)
     ).to.be.revertedWithCustomError(integrator, "ExceedsPerTxCap");
 
-    // A BRL-registered merchant → 100 cap.
+    // A BRL-registered merchant: exactly the same two caps.
     await integrator.connect(merchant2).registerMerchant(enc("joao@pix"), "Café", "BRL", SECTOR);
     expect(await integrator.perTxCap(BRL)).to.equal(USDC(100));
     await expect(integrator.connect(diamond).validateOrder(merchant2.address, USDC(100), BRL)).to
@@ -433,10 +439,11 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     await expect(
       integrator.connect(diamond).validateOrder(merchant2.address, USDC(101), BRL)
     ).to.be.revertedWithCustomError(integrator, "ExceedsPerTxCap");
-    // And a BRL merchant can't be forced under the INR cap by passing INR either
-    // (still uses their registered 100). 51 ok.
-    await expect(integrator.connect(diamond).validateOrder(merchant2.address, USDC(51), INR)).to.not
+    await expect(integrator.connect(diamond).validateOrder(merchant2.address, USDC(50), INR)).to.not
       .be.reverted;
+    await expect(
+      integrator.connect(diamond).validateOrder(merchant2.address, USDC(51), INR)
+    ).to.be.revertedWithCustomError(integrator, "ExceedsPerTxCap");
   });
 
   it("3c. the Safe can change the daily limit on-chain (no redeploy)", async function () {
@@ -751,9 +758,9 @@ describe("MerchantTerminalIntegrator — registration, limits, settlement, withd
     expect(await integrator.lockPeriod(BRL)).to.equal(1800); // override wins
     expect(await integrator.lockPeriod(INR)).to.equal(1200); // still global
 
-    // ── a real deposit for a BRL merchant uses the BRL hold (1800s), not global ──
+    // ── a real payment in BRL uses the BRL hold (1800s), not global ──
     await integrator.connect(merchant2).registerMerchant(enc("joao@pix"), "Café", "BRL", SECTOR);
-    const brlOrder = await placeOrder(merchant2, 2); // completed order → a bucket
+    const brlOrder = await placeOrder(merchant2, 2, BRL); // completed order → a bucket
     const tx = await mockDiamond.simulateOrderComplete(brlOrder);
     const receipt = await tx.wait();
     const blk = await ethers.provider.getBlock(receipt!.blockNumber);
