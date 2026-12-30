@@ -1778,6 +1778,21 @@ describe("KontigoRampIntegrator", function () {
       await expect(buyFor(P(3, CIRCLE, 300_380_000n), user, pilot)).to.emit(pilot, "BuyPlaced");
     });
 
+    it("rejects INR after the pilot without blocking other markets", async () => {
+      await pilot.finishPilot();
+      await expect(
+        pilot.setMarket(ethers.encodeBytes32String("INR"), 50n)
+      ).to.be.revertedWithCustomError(pilot, "InvalidMarket");
+      expect(await pilot.marketCurrency()).to.equal(VEN);
+      expect(await pilot.paymentChannel()).to.equal(49n);
+      for (const code of ["BRL", "ARS"]) {
+        const currency = ethers.encodeBytes32String(code);
+        await expect(pilot.setMarket(currency, 50n))
+          .to.emit(pilot, "MarketSet")
+          .withArgs(currency, 50n);
+      }
+    });
+
     it("keeps market changes under owner control after the internal pilot", async () => {
       await pilot.finishPilot();
       const next = ethers.encodeBytes32String("VEN B2B");

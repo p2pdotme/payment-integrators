@@ -800,7 +800,8 @@ contract KontigoRampIntegrator is IP2PIntegrator, Ownable2Step, ReentrancyGuard,
 
     /// @notice Configure a later market without changing the wallet proxies.
     function setMarket(bytes32 currency, uint256 channel) external onlyOwner {
-        if (pilot || currency == bytes32(0) || channel == 0) revert InvalidMarket();
+        if (pilot || currency == bytes32(0) || currency == "INR" || channel == 0)
+            revert InvalidMarket();
         marketCurrency = currency;
         paymentChannel = channel;
         emit MarketSet(currency, channel);

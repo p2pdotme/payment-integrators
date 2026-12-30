@@ -289,19 +289,23 @@ The requested network must match the RPC chain ID in every mode. Set
 explicitly. On every network the script stops if the Diamond does not lead to a
 readable user blacklist, because the contract would refuse every order. The initial
 deployment and verification require `CIRCLE_IDS=7`, VEN, channel 49 and a
-maximum of 5 USDC per order and per wallet per UTC day. The global daily cap must be agreed separately. The immutable ceilings
-are separate from these operating caps. The script refuses a per-order cap at or
+maximum of 5 USDC per order and per wallet per UTC day. Set the pilot global cap
+to 25 USDC per UTC day. Set the immutable ceilings at deployment to 200 USDC per
+order, 1,000 per wallet per UTC day and 50,000 globally per UTC day.
+The script refuses a per-order cap at or
 below the Diamond's live small-order threshold, or a Diamond that does not report
 one. A cancelled 5 USDC test can use the entire daily allowance of a pilot wallet.
 Tests of 2.50 USDC leave room for one retry while they stay above the threshold.
 
-After internal approval to open access, the Safe can call `finishPilot()`
+Keep the pilot caps until both teams confirm the test succeeded.
+After both teams approve opening access, the Safe can call `finishPilot()`
 once, which lets the verifier verify wallets if one is set. Leaving pilot mode is
 permanent, does not increase limits and makes the pilot verification script fail.
 The script also fails if a verifier is set during the pilot.
 The Safe can separately raise operating caps within the immutable ceilings.
-The intended product limits are 250 USDC per order and 500 USDC per wallet
-per UTC day. For a later market, the Safe can change the currency and channel
+Launch caps are 200 USDC per order, 1,000 per wallet per UTC day and 2,500
+globally per UTC day. The contract rejects `INR`. After agreeing on a new market
+with P2P.me, the Safe can change the currency and channel
 with `setMarket` and update the circle allowlist with `setCircle` while
 entries are paused. The whole-céntimo check applies only to the code `VEN`.
 Keep the payment route direct for existing orders.
