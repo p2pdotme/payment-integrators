@@ -1,102 +1,91 @@
 /**
- * FORK CHECK — run against a local fork of Base Sepolia, never a live network.
+ * FORK CHECK: real shops of the old contracts are carried over to V4 with their data.
  *
  *   npx hardhat node --port 8546 --fork <BASE_SEPOLIA_RPC>
- *   npx hardhat run scripts/fork-check-import.ts --network fork
+ *   FORK_MERCHANTS=0x…,0x… npx hardhat run scripts/fork-check-import.ts --network fork
  *
- * Deploys the NEW integrator on the fork, points it at the REAL previous
- * integrators, and checks that real merchants are carried over with their
- * real data — no registration — including a payment link created by a merchant
- * who never registered on the new contract.
+ * FORK_MERCHANTS: wallets of shops that are registered on one of the old contracts. The
+ * first ones are carried over by a call for them; the last one just makes a payment link,
+ * and must be carried over by that alone.
+ * LOGS_RPC, LOG_CHUNK: optional, for the old contracts' past events. See fork-e2e.ts.
+ *
+ * It runs on a local copy only. Last run for V4: 2026-12-26, on a copy of Base Sepolia
+ * (chain 84532) at block 76,779,000, with 8 shops of all three old contracts, none of them
+ * frozen. All 65 checks passed.
  */
-import { ethers, network } from "hardhat";
+import { ethers } from "hardhat";
+import { errorText } from "./lib/chain";
+import {
+  as,
+  BASE_SEPOLIA,
+  check,
+  checksPassed,
+  deployV4,
+  fromEnv,
+  refused,
+  requireFork,
+  tx,
+} from "./lib/fork";
 
 const PREVIOUS = [
-  "0x4c4223DdfD0cc1a252013FBA4b8444eECda8A236", // current live
+  "0x4c4223DdfD0cc1a252013FBA4b8444eECda8A236",
   "0x2Edcf5E918F181d8CE5b15827a78Ebd83A0efDd6",
-  "0x10A08aa7D5078C7210Ba848941ACC36982701eAf", // oldest (no sector)
-];
-const MERCHANTS = [
-  "0x02c8afe208948cDCC18C81D2B49eE18700526647",
-  "0x4f45446a6E934Fd03A353eC4DAc7Cd544f03d426",
+  "0x10A08aa7D5078C7210Ba848941ACC36982701eAf", // the oldest, without a business sector
 ];
 const DIAMOND = "0xeb0BB8E3c014D915D9B2df03aBB130a1Fb44beb9";
 const USDC = "0x4095fE4f1E636f11A95820BA2bB87F335Bd1040d";
+const INR = ethers.encodeBytes32String("INR");
 
 async function main() {
-  if (network.name !== "fork") throw new Error("fork only");
-  const libs: Record<string, string> = {};
-  for (const n of [
-    "PaymentLinksLib",
-    "MerchantRegistryLib",
-    "SettlementLib",
-    "MerchantImportLib",
-  ]) {
-    const c = await (await ethers.getContractFactory(n)).deploy();
-    await c.waitForDeployment();
-    libs[n] = await c.getAddress();
-  }
-  const F = await ethers.getContractFactory("MerchantTerminalIntegrator", { libraries: libs });
-  const i: any = await F.deploy(DIAMOND, USDC, []);
-  await i.waitForDeployment();
-  await (await i.setPreviousIntegrators(PREVIOUS)).wait();
-  console.log("new integrator (fork):", await i.getAddress());
+  await requireFork(BASE_SEPOLIA);
+  const shops = fromEnv("FORK_MERCHANTS", "shops of the old contracts");
+  const { integrator: i } = await deployV4({ diamond: DIAMOND, usdc: USDC, previous: PREVIOUS });
 
-  const old = new ethers.Contract(
-    PREVIOUS[0],
-    ["function registered(address) view returns (bool)"],
-    ethers.provider
-  );
-  for (const m of MERCHANTS) {
-    const before = await i.registered(m);
-    const rc = await (await i.importMerchant(m)).wait();
-    const ev = rc.logs
-      .map((l: any) => {
-        try {
-          return i.interface.parseLog(l);
-        } catch {
-          return null;
-        }
-      })
-      .find((e: any) => e?.name === "MerchantImported");
-    const [payout, name, currency, reg, frozen, sector] = await i.getMerchantInfo(m);
-    console.log(
-      `${m.slice(0, 6)}: registered before=${before} after=${reg} | from ${ev ? ev.args.fromIntegrator.slice(0, 6) : "-"}` +
-        ` | shop="${name}" currency=${ethers.decodeBytes32String(currency)} sector="${ethers.decodeBytes32String(sector)}"` +
-        ` payoutBytes=${(payout.length - 2) / 2} frozen=${frozen} | on live 0x4c42: ${await old.registered(m)}`
-    );
+  /** The shop's data on the contract it came from. */
+  const before = (contract: string, shop: string) =>
+    new ethers.Contract(
+      contract,
+      [
+        "function merchants(address) view returns (address, bytes payout, string name, bytes32 currency, uint256, bool frozen)",
+      ],
+      ethers.provider
+    ).merchants(shop);
+  const compare = async (shop: string, receipt: any) => {
+    const [event] = receipt.logs
+      .map((l: any) => i.interface.parseLog(l))
+      .filter((e: any) => e?.name === "MerchantImported");
+    check(!!event, `${shop} was carried over`);
+    const old = await before(event.args.fromIntegrator, shop);
+    const now = await i.getMerchantInfo(shop);
+    check(now.isRegistered, `  from ${event.args.fromIntegrator}, registered now`);
+    check(now.shopName === old.name, `  same name`);
+    check(now.encPayoutId === old.payout, `  same payout data`);
+    // An old "inr" becomes "INR", every other currency code stays as it is.
+    const code = (c: string) => ethers.decodeBytes32String(c).toUpperCase();
+    check(code(now.currency) === code(old.currency), `  same currency ${code(now.currency)}`);
+    check(now.isFrozen === old.frozen, `  frozen: ${now.isFrozen}, as before`);
+  };
+
+  const last = shops[shops.length - 1];
+  for (const shop of shops.slice(0, -1)) {
+    check(!(await i.registered(shop)), `${shop} is not on V4 yet`);
+    await compare(shop, await tx(i.importMerchant(shop)));
+    check(!(await i.importMerchant.staticCall(shop)), "  a second time nothing happens");
   }
 
-  // A merchant who never registered on the new contract creates a link.
-  const m = MERCHANTS[1];
-  const fresh = await i.importMerchant.staticCall(m); // already imported above → false
-  await network.provider.request({ method: "hardhat_impersonateAccount", params: [m] });
-  await network.provider.request({
-    method: "hardhat_setBalance",
-    params: [m, "0xDE0B6B3A7640000"],
-  });
-  const signer = await ethers.getSigner(m);
-  const i2 = F.attach(await i.getAddress()).connect(signer) as any;
-  await (
-    await i2.createLink(ethers.id("fork-link"), 0, ethers.encodeBytes32String("INR"), 0, 0, "0x")
-  ).wait();
-  console.log(
-    `link created by ${m.slice(0, 6)} with no registration: count=${await i.getMerchantLinkCount(m)} (re-import returned ${fresh})`
+  check(!(await i.registered(last)), `${last} is not on V4 yet`);
+  const shop = i.connect(await as(last));
+  await compare(last, await tx(shop.createLink(1, 0, INR, 0, 0, "0x")));
+  check((await i.getMerchantLinkCount(last)) === 1n, "  and has the link, without registering");
+  await refused(
+    () => shop.registerMerchant("0x", "Fresh try", "INR", ethers.encodeBytes32String("Retail")),
+    "a shop that was carried over cannot register again",
+    "AlreadyRegistered"
   );
-
-  // And a registerMerchant attempt by a returning merchant is refused.
-  await i2
-    .registerMerchant("0x", "Fresh Try", "INR", ethers.encodeBytes32String("X"))
-    .then(() => console.log("registerMerchant: UNEXPECTEDLY SUCCEEDED"))
-    .catch((e: any) =>
-      console.log(
-        "registerMerchant by returning merchant refused:",
-        e.shortMessage || e.message.slice(0, 80)
-      )
-    );
+  console.log(`\n${checksPassed()} checks passed`);
 }
 
 main().catch((e) => {
-  console.error(e);
-  process.exit(1);
+  console.error(errorText(e));
+  process.exitCode = 1;
 });

@@ -2,23 +2,9 @@ import { expect } from "chai";
 import hre, { ethers } from "hardhat";
 import { time } from "@nomicfoundation/hardhat-network-helpers";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
+import { deployRouter, deployTerminal, linkIdOf } from "./helpers/merchantTerminal";
 
 const SECTOR = ethers.encodeBytes32String("Retail");
-
-async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
-  const out: Record<string, string> = {};
-  for (const name of [
-    "PaymentLinksLib",
-    "MerchantRegistryLib",
-    "SettlementLib",
-    "MerchantImportLib",
-  ]) {
-    const c = await (await ethers.getContractFactory(name)).deploy();
-    await c.waitForDeployment();
-    out[name] = await c.getAddress();
-  }
-  return out;
-}
 
 /**
  * Disputes on payment-link orders.
@@ -64,22 +50,25 @@ describe("Link-order disputes", function () {
   /** The merchant's own dispute opens 6 h after placement (the customer goes first). */
   const MERCHANT_DELAY = 6 * 3600;
 
+  const SALT = ethers.id("salt-1");
+  const SALT2 = ethers.id("salt-2");
   let LINK: string;
   let LINK2: string;
   let LINK_M2: string;
 
   beforeEach(async function () {
-    [owner, merchant1, merchant2, agent1, agent2, customer, attacker] = await ethers.getSigners();
+    [, merchant1, merchant2, agent1, agent2, customer, attacker] = await ethers.getSigners();
 
     mockUsdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
     mockDiamond = await (
       await ethers.getContractFactory("MockDiamond")
     ).deploy(await mockUsdc.getAddress());
 
-    const libs = await deployMerchantTerminalLibs();
-    integrator = await (
-      await ethers.getContractFactory("MerchantTerminalIntegrator", { libraries: libs })
-    ).deploy(await mockDiamond.getAddress(), await mockUsdc.getAddress(), []);
+    // `owner` is the Safe here: the one address with every power (V4).
+    ({ integrator, safe: owner } = await deployTerminal(
+      await mockDiamond.getAddress(),
+      await mockUsdc.getAddress()
+    ));
 
     erc721Client = await (
       await ethers.getContractFactory("SimpleERC721Client")
@@ -95,21 +84,18 @@ describe("Link-order disputes", function () {
     await integrator.connect(merchant1).registerMerchant(enc("m1"), "Ramesh Sarees", "INR", SECTOR);
     await integrator.connect(merchant2).registerMerchant(enc("m2"), "Other Shop", "INR", SECTOR);
 
-    router = await (
-      await ethers.getContractFactory("LinkRouter")
-    ).deploy(await integrator.getAddress());
+    router = await deployRouter(await integrator.getAddress());
     await integrator.setTrustedRelayer(await router.getAddress());
 
-    const lib = await ethers.getContractAt("PaymentLinksLib", libs.PaymentLinksLib);
-    LINK = await lib.computeLinkId(merchant1.address, ethers.id("salt-1"));
-    LINK2 = await lib.computeLinkId(merchant1.address, ethers.id("salt-2"));
-    LINK_M2 = await lib.computeLinkId(merchant2.address, ethers.id("salt-1"));
+    LINK = linkIdOf(merchant1.address, SALT);
+    LINK2 = linkIdOf(merchant1.address, SALT2);
+    LINK_M2 = linkIdOf(merchant2.address, SALT);
   });
 
   // ─── Helpers ──────────────────────────────────────────────────────
 
-  const mkLink = (id: string, as = merchant1) =>
-    integrator.connect(as).createLink(id, UNIT_PRICE, INR, 0, 0, CONFIG);
+  const mkLink = (salt: string, as = merchant1) =>
+    integrator.connect(as).createLink(salt, UNIT_PRICE, INR, 0, 0, CONFIG);
 
   const register = (id: string, agent: SignerWithAddress, as = merchant1) =>
     router.connect(as).registerAgent(id, agent.address);
@@ -182,8 +168,29 @@ describe("Link-order disputes", function () {
     return ethers.getContractAt("UserProxy", await integrator.proxyAddress(m.address));
   }
 
+  /** When the order was placed, as the Diamond has it: the 6 h and the 24 h count from here. */
+  const placedAt = async (orderId: bigint) =>
+    Number((await mockDiamond.getOrdersById(orderId)).placedTimestamp);
+
+  /**
+   * `call` goes through the caller's OWN proxy, but `who` never placed an order, so
+   * there is no contract at that address. Such a call fails without an error to name.
+   */
+  async function expectNoProxyToReach(who: SignerWithAddress, call: Promise<unknown>) {
+    await expect(call).to.be.revertedWithoutReason();
+    expect(await ethers.provider.getCode(await integrator.proxyAddress(who.address))).to.equal(
+      "0x"
+    );
+  }
+
+  /** The Diamond refuses `call` with `error`; merchant1's proxy wraps that in CallFailed. */
+  const refusedByDiamond = (call: Promise<unknown>, error: string) =>
+    expect(call)
+      .to.be.revertedWithCustomError(proxy1, "CallFailed")
+      .withArgs(mockDiamond.interface.encodeErrorResult(error, []));
+
   beforeEach(async function () {
-    await mkLink(LINK);
+    await mkLink(SALT);
     await register(LINK, agent1);
     proxy1 = await proxyOf(merchant1);
   });
@@ -262,9 +269,7 @@ describe("Link-order disputes", function () {
 
     it("a dispute signature for another Router is refused", async function () {
       const orderId = await cancelledAfterPaying();
-      const other = await (
-        await ethers.getContractFactory("LinkRouter")
-      ).deploy(await integrator.getAddress());
+      const other = await deployRouter(await integrator.getAddress());
       await expect(
         router
           .connect(agent1)
@@ -279,7 +284,7 @@ describe("Link-order disputes", function () {
         router.connect(attacker).dispute(LINK, orderId, LAST4, s)
       ).to.be.revertedWithCustomError(router, "NotLinkAgent");
 
-      await mkLink(LINK2);
+      await mkLink(SALT2);
       await register(LINK2, agent2);
       await expect(
         router.connect(agent2).dispute(LINK2, orderId, LAST4, await disputeSig(LINK2, orderId))
@@ -299,12 +304,15 @@ describe("Link-order disputes", function () {
           integrator.connect(who).linkDispute(LINK, orderId, LAST4, false)
         ).to.be.revertedWithCustomError(integrator, "DisputeTooEarly");
       }
-      // After it, a stranger's call still goes through their OWN proxy, which
-      // is not this order's user: nothing is filed.
+      // After it, a stranger's call still goes through their OWN proxy. These two
+      // have none, so nothing is filed. (With a proxy, the Diamond refuses: see
+      // "cannot dispute another merchant's order".)
       await time.increase(MERCHANT_DELAY);
       for (const who of [attacker, agent1]) {
-        await expect(integrator.connect(who).linkDispute(LINK, orderId, LAST4, false)).to.be
-          .reverted;
+        await expectNoProxyToReach(
+          who,
+          integrator.connect(who).linkDispute(LINK, orderId, LAST4, false)
+        );
       }
       expect((await mockDiamond.getOrdersById(orderId)).disputeInfo.status).to.equal(0);
     });
@@ -323,17 +331,19 @@ describe("Link-order disputes", function () {
     it("not before 15 minutes after placement", async function () {
       const orderId = await paidOrder();
       await mockDiamond.simulateOrderCancelled(orderId);
-      await expect(
-        router.connect(agent1).dispute(LINK, orderId, LAST4, await disputeSig(LINK, orderId))
-      ).to.be.revertedWithCustomError(proxy1, "CallFailed");
+      await refusedByDiamond(
+        router.connect(agent1).dispute(LINK, orderId, LAST4, await disputeSig(LINK, orderId)),
+        "DisputeTimeNotReached"
+      );
     });
 
     it("not after 24 hours", async function () {
       const orderId = await cancelledAfterPaying();
       await time.increase(24 * 3600);
-      await expect(
-        router.connect(agent1).dispute(LINK, orderId, LAST4, await disputeSig(LINK, orderId))
-      ).to.be.revertedWithCustomError(proxy1, "CallFailed");
+      await refusedByDiamond(
+        router.connect(agent1).dispute(LINK, orderId, LAST4, await disputeSig(LINK, orderId)),
+        "DisputeTimeExpired"
+      );
     });
 
     it("not on an order that was never marked paid, nor one still open", async function () {
@@ -345,9 +355,10 @@ describe("Link-order disputes", function () {
       const open = await paidOrder();
       await time.increase(15 * 60);
       for (const orderId of [unpaid, open]) {
-        await expect(
-          router.connect(agent1).dispute(LINK, orderId, LAST4, await disputeSig(LINK, orderId))
-        ).to.be.revertedWithCustomError(proxy1, "CallFailed");
+        await refusedByDiamond(
+          router.connect(agent1).dispute(LINK, orderId, LAST4, await disputeSig(LINK, orderId)),
+          "InvalidOrderStatusToRaiseDispute"
+        );
       }
     });
 
@@ -355,9 +366,10 @@ describe("Link-order disputes", function () {
       const orderId = await cancelledAfterPaying();
       const s = await disputeSig(LINK, orderId);
       await router.connect(agent1).dispute(LINK, orderId, LAST4, s);
-      await expect(
-        router.connect(agent1).dispute(LINK, orderId, LAST4, s)
-      ).to.be.revertedWithCustomError(proxy1, "CallFailed");
+      await refusedByDiamond(
+        router.connect(agent1).dispute(LINK, orderId, LAST4, s),
+        "CannotRaiseDisputeTwice"
+      );
     });
   });
 
@@ -374,6 +386,23 @@ describe("Link-order disputes", function () {
         .withArgs(orderId, await integrator.proxyAddress(merchant1.address), LAST4);
     });
 
+    it("opens exactly 6 hours after placement: refused one second earlier", async function () {
+      const orderId = await cancelledAfterPaying();
+      const opens = (await placedAt(orderId)) + MERCHANT_DELAY;
+      // A fixed gas limit: no estimate first, so the call itself runs at that second.
+      const file = () =>
+        integrator
+          .connect(merchant1)
+          .linkDispute(ethers.ZeroHash, orderId, LAST4, false, { gasLimit: 1_000_000 });
+
+      await time.setNextBlockTimestamp(opens - 1);
+      await expect(file()).to.be.revertedWithCustomError(integrator, "DisputeTooEarly");
+      await time.setNextBlockTimestamp(opens);
+      await expect(file())
+        .to.emit(mockDiamond, "MockDisputeRaised")
+        .withArgs(orderId, await integrator.proxyAddress(merchant1.address), LAST4);
+    });
+
     it("not before 6 hours: the customer gets the first chance (review #118, 2)", async function () {
       const orderId = await cancelledAfterPaying(); // 15 min after placement
       await expect(
@@ -384,9 +413,12 @@ describe("Link-order disputes", function () {
       expect((await mockDiamond.getOrdersById(orderId)).disputeInfo.redactTransId).to.equal(LAST4);
       // Later the merchant cannot replace it: the Diamond takes one dispute per order.
       await time.increase(MERCHANT_DELAY);
+      const err = mockDiamond.interface.encodeErrorResult("CannotRaiseDisputeTwice", []);
       await expect(
         integrator.connect(merchant1).linkDispute(ethers.ZeroHash, orderId, 1111n, false)
-      ).to.be.reverted;
+      )
+        .to.be.revertedWithCustomError(proxy1, "CallFailed")
+        .withArgs(err);
       expect((await mockDiamond.getOrdersById(orderId)).disputeInfo.redactTransId).to.equal(LAST4);
     });
 
@@ -394,14 +426,15 @@ describe("Link-order disputes", function () {
       const orderId = await cancelledAfterPaying();
       await time.increase(MERCHANT_DELAY);
       // Without a proxy at all (never sold anything), the call has nothing to reach.
-      await expect(integrator.connect(attacker).linkDispute(ethers.ZeroHash, orderId, LAST4, false))
-        .to.be.reverted;
-      await expect(
-        integrator.connect(merchant2).linkDispute(ethers.ZeroHash, orderId, LAST4, false)
-      ).to.be.reverted;
+      for (const who of [attacker, merchant2]) {
+        await expectNoProxyToReach(
+          who,
+          integrator.connect(who).linkDispute(ethers.ZeroHash, orderId, LAST4, false)
+        );
+      }
 
       // With a real proxy of their own, it is the Diamond that says no.
-      await mkLink(LINK_M2, merchant2);
+      await mkLink(SALT, merchant2);
       await register(LINK_M2, agent2, merchant2);
       await router
         .connect(agent2)
@@ -425,7 +458,7 @@ describe("Link-order disputes", function () {
 
     it("a dispute on one merchant's link never reaches another merchant's proxy", async function () {
       // merchant2's link and order: merchant1's link wallet cannot touch it.
-      await mkLink(LINK_M2, merchant2);
+      await mkLink(SALT, merchant2);
       await register(LINK_M2, agent2, merchant2);
       const orderId = await cancelledAfterPaying(LINK_M2, agent2);
       await expect(
@@ -583,7 +616,7 @@ describe("Link-order disputes", function () {
         router,
         "NotLinkAgent"
       );
-      await mkLink(LINK2);
+      await mkLink(SALT2);
       await register(LINK2, agent2);
       await expect(
         router.connect(agent2).appeal(LINK2, orderId, await appealSig(LINK2, orderId, 1))
@@ -620,10 +653,12 @@ describe("Link-order disputes", function () {
     it("a merchant appeals only as themselves: linkId is ignored, the Diamond refuses another's order", async function () {
       const orderId = await disputed();
       // No proxy at all: nothing to reach.
-      await expect(integrator.connect(attacker).linkDispute(LINK, orderId, 0n, true)).to.be
-        .reverted;
+      await expectNoProxyToReach(
+        attacker,
+        integrator.connect(attacker).linkDispute(LINK, orderId, 0n, true)
+      );
       // A real proxy of their own, naming merchant1's link: still their OWN proxy calls.
-      await mkLink(LINK_M2, merchant2);
+      await mkLink(SALT, merchant2);
       await register(LINK_M2, agent2, merchant2);
       await router
         .connect(agent2)
@@ -657,15 +692,11 @@ describe("Link-order disputes", function () {
   // ─── Review #118, finding 3: the link's records ──────────────────
 
   describe("a paid-then-cancelled order keeps its link use until it cannot come back", function () {
+    const SALT_ONE = ethers.id("single-use");
     let ONE: string;
     beforeEach(async function () {
-      ONE = ethers.keccak256(
-        ethers.AbiCoder.defaultAbiCoder().encode(
-          ["address", "bytes32"],
-          [merchant1.address, ethers.id("single-use")]
-        )
-      );
-      await integrator.connect(merchant1).createLink(ONE, UNIT_PRICE, INR, 0, 1, CONFIG);
+      ONE = linkIdOf(merchant1.address, SALT_ONE);
+      await integrator.connect(merchant1).createLink(SALT_ONE, UNIT_PRICE, INR, 0, 1, CONFIG);
       await register(ONE, agent2);
     });
     const uses = async () => (await integrator.getLink(ONE)).uses;
@@ -714,6 +745,22 @@ describe("Link-order disputes", function () {
       );
     });
 
+    it("the use comes back right after the 24 hours in which p2p.me takes a dispute", async function () {
+      const orderId = await cancelledAfterPaying(ONE, agent2);
+      const ends = (await placedAt(orderId)) + 24 * 3600;
+      // A fixed gas limit: no estimate first, so the call itself runs at that second.
+      const release = () =>
+        integrator.connect(attacker).releaseLinkClaim(orderId, { gasLimit: 1_000_000 });
+
+      // In that last second the customer can still open one, so the use is not free yet.
+      await time.setNextBlockTimestamp(ends);
+      await expect(release()).to.be.revertedWithCustomError(integrator, "ClaimStillDisputable");
+      expect(await uses()).to.equal(1);
+      await time.setNextBlockTimestamp(ends + 1);
+      await release();
+      expect(await uses()).to.equal(0);
+    });
+
     it("an open dispute holds it past 24 h; a lost one lets it go", async function () {
       const orderId = await cancelledAfterPaying(ONE, agent2);
       await router.connect(agent2).dispute(ONE, orderId, LAST4, await disputeSig(ONE, orderId));
@@ -743,18 +790,42 @@ describe("Link-order disputes", function () {
       expect(await uses()).to.equal(0);
       await placeOne();
     });
+
+    it("a cancel that p2p.me did not report: only this call gives the use back", async function () {
+      // p2p.me's cancel callback is off until it is switched on for us, and it can fail.
+      // Nobody said "I have paid", so there is no claim and no strike, only a use that is taken.
+      await placeOne();
+      const orderId = await lastOrderId();
+      await mockDiamond.simulateOrderCancelledNoCallback(orderId);
+      await expect(placeOne()).to.be.revertedWithCustomError(integrator, "LinkAlreadyUsed");
+
+      await time.increaseTo((await placedAt(orderId)) + 24 * 3600 + 1);
+      await integrator.connect(attacker).releaseLinkClaim(orderId);
+      expect(await uses()).to.equal(0);
+      await placeOne(); // the link takes a new payment
+      expect(await uses()).to.equal(1);
+
+      // p2p.me can still reopen the first order and complete it. The shop gets its money, and
+      // the second customer's order keeps its use.
+      await mockDiamond.simulateOrderComplete(orderId);
+      expect((await integrator.getMerchantBalance(merchant1.address)).totalDeposited).to.equal(
+        UNIT_PRICE
+      );
+      expect(await uses()).to.equal(1);
+      expect(await strikes()).to.equal(0);
+    });
   });
 
   // ─── Size ─────────────────────────────────────────────────────────
 
   describe("the integrator stays deployable", function () {
-    it("keeps at least 200 bytes under the EIP-170 limit", async function () {
+    it("keeps at least 1,000 bytes under the EIP-170 limit", async function () {
       // Under `hardhat coverage` the artifact is instrumented (a counter in every
       // branch, about 3x the size), so its size says nothing about what deploys.
       if ((hre as any).__SOLIDITY_COVERAGE_RUNNING) this.skip();
       const art = require("../artifacts/contracts/integrators/merchant-terminal/MerchantTerminalIntegrator.sol/MerchantTerminalIntegrator.json");
       const size = (art.deployedBytecode.length - 2) / 2;
-      expect(size).to.be.at.most(24576 - 200);
+      expect(size).to.be.at.most(24576 - 1000);
     });
   });
 });

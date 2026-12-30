@@ -12,7 +12,7 @@ import { IMerchantTerminalLinks } from "../../interfaces/IMerchantTerminalLinks.
  *
  * WHY THIS CONTRACT EXISTS
  * A customer paying a link has no wallet and no gas, so something must sign the
- * on-chain steps for them. Until now that was a single funded key: a single
+ * on-chain steps for them. Before the Router that was a single funded key: a single
  * point of failure, with no spending limits, and one nonce sequence that blocks
  * under load. A pool of such keys was rejected for the same reason — it
  * multiplies the funding problem instead of removing it.
@@ -33,7 +33,7 @@ import { IMerchantTerminalLinks } from "../../interfaces/IMerchantTerminalLinks.
  *     point, so its behaviour cannot be redirected after deployment.
  *   • It has no owner, no admin, no proxy and no upgrade path. The integrator
  *     address is immutable.
- *   • Its entire reach into custody code is `IMerchantTerminalLinks` — three
+ *   • Its entire reach into custody code is `IMerchantTerminalLinks` — four
  *     link calls. It cannot name a withdrawal, a profile edit, or the Diamond.
  *
  * TWO CREDENTIALS, NEITHER SUFFICIENT ALONE
@@ -58,10 +58,18 @@ contract LinkRouter is EIP712 {
     ///         setter and therefore no admin to compromise.
     IMerchantTerminalLinks public immutable integrator;
 
+    /// @notice The Router of the previous integrator, whose links keep the wallet
+    ///         they already have (see linkAgent). Zero if there is none. Immutable,
+    ///         for the same reason.
+    LinkRouter public immutable previousRouter;
+
     // ─── Storage ──────────────────────────────────────────────────────
 
-    /// @notice linkId => the account-abstraction wallet allowed to drive it.
-    /// @dev This binding is what makes scoping exact. The wallet for link A is
+    /// @dev linkId => the account-abstraction wallet allowed to drive it, for links
+    ///      registered HERE. Read it through linkAgent, which also answers for the
+    ///      previous Router's links.
+    ///
+    ///      This binding is what makes scoping exact. The wallet for link A is
     ///      a different address from the wallet for link B, so a leaked key
     ///      cannot act on any other link — not because a permission list
     ///      forbids it, but because it is the wrong address.
@@ -71,7 +79,7 @@ contract LinkRouter is EIP712 {
     ///      already in flight. Recovery from a suspected key leak is to revoke
     ///      the link and issue a new one, which is a single tap and costs the
     ///      merchant nothing.
-    mapping(bytes32 => address) public linkAgent;
+    mapping(bytes32 => address) private _agents;
 
     /// @dev orderId => the customer key that placed it, and the link it belongs
     ///      to. `customer` is the gate on mark-paid and cancel; `linkId` gives a
@@ -150,12 +158,33 @@ contract LinkRouter is EIP712 {
 
     // ─── Construction ─────────────────────────────────────────────────
 
-    constructor(address integrator_) EIP712("P2P LinkRouter", "1") {
+    /// @param previousRouter_ The previous integrator's Router, or zero.
+    constructor(address integrator_, LinkRouter previousRouter_) EIP712("P2P LinkRouter", "1") {
         if (integrator_ == address(0)) revert ZeroAddress();
         integrator = IMerchantTerminalLinks(integrator_);
+        previousRouter = previousRouter_;
     }
 
     // ─── Registration ─────────────────────────────────────────────────
+
+    /**
+     * @notice The wallet allowed to drive a link, or zero if it has none. Reverts
+     *         LinkNotFound if only the previous Router knows the id and the integrator
+     *         does not take that link over.
+     * @dev A link of the previous integrator keeps its wallet: nobody has to register
+     *      a printed QR code or a website's link again. The previous Router's answer
+     *      counts only while BOTH integrators name the same owner for the link, so a
+     *      wallet never speaks for somebody else's link.
+     */
+    function linkAgent(bytes32 linkId) public view returns (address agent) {
+        agent = _agents[linkId];
+        if (agent != address(0) || address(previousRouter) == address(0)) return agent;
+        agent = previousRouter.linkAgent(linkId);
+        if (agent == address(0)) return agent;
+        (address ownerNow, , , , , , , ) = integrator.getLink(linkId);
+        (address ownerThen, , , , , , , ) = previousRouter.integrator().getLink(linkId);
+        if (ownerNow != ownerThen) return address(0);
+    }
 
     /**
      * @notice Bind a link to the wallet allowed to drive it.
@@ -173,8 +202,8 @@ contract LinkRouter is EIP712 {
         if (agent == address(0)) revert ZeroAddress();
         (address owner, , , , , , , ) = integrator.getLink(linkId);
         if (msg.sender != owner) revert NotLinkOwner();
-        if (linkAgent[linkId] != address(0)) revert AgentAlreadySet();
-        linkAgent[linkId] = agent;
+        if (linkAgent(linkId) != address(0)) revert AgentAlreadySet();
+        _agents[linkId] = agent;
         emit AgentRegistered(linkId, agent, owner);
     }
 
@@ -201,7 +230,7 @@ contract LinkRouter is EIP712 {
         string calldata pubKey,
         address customer
     ) external nonReentrant returns (uint256 orderId) {
-        if (msg.sender != linkAgent[linkId]) revert NotLinkAgent();
+        if (msg.sender != linkAgent(linkId)) revert NotLinkAgent();
         if (customer == address(0)) revert ZeroAddress();
 
         orderId = integrator.relayerPlaceOrder(
@@ -366,7 +395,7 @@ contract LinkRouter is EIP712 {
         bytes32 structHash,
         bytes calldata signature
     ) private view {
-        if (msg.sender != linkAgent[linkId]) revert NotLinkAgent();
+        if (msg.sender != linkAgent(linkId)) revert NotLinkAgent();
 
         Order storage o = orders[orderId];
         if (o.customer == address(0)) revert UnknownOrder();

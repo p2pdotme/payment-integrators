@@ -1,75 +1,120 @@
-import { ethers } from "hardhat";
-import { checkMultisig, handoffStatus, printSafeBatch, proposeHandoff } from "./lib/superAdmin";
-
 /**
- * Hand the integrator's super-admin to a multisig, or check that it is done.
- * (deploy-link-router.ts already runs the "propose" step when
- * SUPER_ADMIN_MULTISIG is set; use this to re-propose after the 7-day window
- * lapses, or to confirm the handoff finished.)
+ * FOR V3 AND OLDER. Puts an old integrator under the team's Safe.
  *
- * Usage:
- *   INTEGRATOR=0x… SUPER_ADMIN_MULTISIG=0x… \
- *     npx hardhat run scripts/handoff-super-admin.ts --network base
+ * V4 does not need this: it has the Safe from its constructor on. The older contracts
+ * started with the deploying wallet as super-admin, and they stay live until their
+ * merchants have withdrawn.
  *
- *   ACTION=status  — read-only: is the multisig root, and has the deployer key
- *                    lost its owner access? Exits 1 if not finished.
- *   ALLOW_SINGLE_SIGNER=1 — testnet only: accept a 1-of-N Safe for a rehearsal.
- *   DEPLOYER=0x…   — for ACTION=status run from another key: the key whose
- *                    access should be gone (defaults to the signer).
+ * Run it for each old contract, in this order (the network is the one the contract is on):
+ *
+ *   ACTION=propose   the current super-admin proposes the Safe. This SENDS a transaction.
+ *                    Nothing changes yet, and the Safe has 7 days to accept.
+ *   ACTION=batch     writes the Safe's batch: accept, take out a relayer that is not
+ *                    its Router, remove every other owner, take away every role.
+ *                    Sends nothing. Two people check and sign it in the Safe app (Apps,
+ *                    Transaction Builder).
+ *   ACTION=status    is it done? Lists what is still open, and exits with 1 if anything is.
+ *                    A node can leave out an event without a sign, and with it somebody who
+ *                    still has a role. So run it with two different nodes (LOGS_RPC).
+ *
+ * The old contracts give a merchant's freeze to one person with SUPPORT. After the batch
+ * only the Safe can freeze there. If somebody has to keep a role on an old contract, take
+ * that line out of the batch before signing; `status` will then keep listing it.
+ *
+ * Environment (names only, see docs/integrators/merchant-terminal.env.example):
+ *   INTEGRATOR             the old integrator
+ *   SAFE_ADDRESS, SAFE_OWNERS, SAFE_SINGLETON, RELAX_SAFE_CHECK
+ *                          as for the V4 deployment: the same Safe, the same check
+ *   OUT                    for ACTION=batch: the file to write, outside this repository
+ *   LOGS_RPC, LOG_CHUNK    optional: another RPC for past events, blocks per request
+ *
+ * It reads old states of the chain, so the network's RPC must keep them (an archive node).
  */
-async function main() {
-  const INTEGRATOR = process.env.INTEGRATOR || "";
-  const MULTISIG = process.env.SUPER_ADMIN_MULTISIG || "";
-  const ACTION = (process.env.ACTION || "propose").toLowerCase();
-  if (!ethers.isAddress(INTEGRATOR)) throw new Error("Set INTEGRATOR to the integrator address.");
-  if (!ethers.isAddress(MULTISIG))
-    throw new Error("Set SUPER_ADMIN_MULTISIG to the multisig address.");
+import { ethers } from "hardhat";
+import { logsProvider, runScript } from "./lib/chain";
+import { isV4, whoHasPower } from "./lib/roles";
+import { outsideRepo, printCalls, writeBatch } from "./lib/safeBatch";
+import {
+  checkSafe,
+  handoverBlocked,
+  handoverCalls,
+  handoverOpenPoints,
+  printSafe,
+  proposeHandover,
+  safeFromEnv,
+} from "./lib/superAdmin";
 
-  const [signer] = await ethers.getSigners();
-  const deployer = process.env.DEPLOYER || signer.address;
-  const { chainId } = await ethers.provider.getNetwork();
-  const integrator: any = await ethers.getContractAt("MerchantTerminalIntegrator", INTEGRATOR);
+export async function main() {
+  const { ACTION = "", INTEGRATOR = "", OUT = "", LOG_CHUNK } = process.env;
+  if (!["propose", "batch", "status"].includes(ACTION)) {
+    throw new Error('Set ACTION to "propose", "batch" or "status"');
+  }
+  if (!ethers.isAddress(INTEGRATOR)) throw new Error("Set INTEGRATOR to the old integrator");
+  const out = ACTION === "batch" ? outsideRepo(OUT, "OUT") : "";
+  const provider = ethers.provider;
+  if (await isV4(provider, INTEGRATOR)) {
+    throw new Error(`${INTEGRATOR} is a V4 contract: it has been under a Safe from the start`);
+  }
 
-  const ms = await checkMultisig(ethers.provider, MULTISIG, {
+  const { chainId } = await provider.getNetwork();
+  const env = safeFromEnv();
+  const signer = ACTION === "propose" ? (await ethers.getSigners())[0] : undefined;
+  if (ACTION === "propose" && !signer) {
+    throw new Error("there is no wallet to send with: see hardhat.config.ts");
+  }
+  const info = await checkSafe(provider, env.safe, {
     chainId,
-    allowSingleSigner: !!process.env.ALLOW_SINGLE_SIGNER,
-    deployer,
+    owners: env.owners,
+    outgoing: signer?.address,
+    singleton: env.singleton,
+    relaxed: env.relaxed,
   });
-  console.log(`multisig   : ${ms.address} (${ms.threshold}-of-${ms.owners.length})`);
-  console.log(`integrator : ${INTEGRATOR}`);
+  const safe = info.address;
+  printSafe(info);
+  console.log(`Integrator  ${INTEGRATOR}\n`);
 
-  if (ACTION === "status") {
-    const s = await handoffStatus(integrator, ethers.provider, ms.address, deployer);
-    console.log(
-      `superAdmin            : ${s.superAdmin}${s.superAdminIsContract ? " (contract)" : " (EOA!)"}`
-    );
-    console.log(`pendingSuperAdmin     : ${s.pending}`);
-    console.log(`deployer still owner  : ${s.deployerStillOwner}`);
-    console.log(
-      s.done ? "\nDONE — the multisig is root and the deployer key holds no access." : "\nNOT DONE."
-    );
-    if (!s.done) {
-      if (s.superAdmin !== ms.address) printSafeBatch(INTEGRATOR, deployer, ms.address);
-      process.exitCode = 1;
-    }
+  if (signer) {
+    await proposeHandover(signer, INTEGRATOR, safe);
+    console.log("Next: ACTION=batch");
     return;
   }
 
-  if (ACTION !== "propose")
-    throw new Error(`ACTION must be "propose" or "status", not "${ACTION}"`);
-  if ((await integrator.superAdmin()).toLowerCase() !== signer.address.toLowerCase()) {
-    throw new Error(`Signer ${signer.address} is not the super-admin; only it can propose.`);
-  }
-  if ((await integrator.trustedRelayer()) === ethers.ZeroAddress) {
+  const power = await whoHasPower(provider, INTEGRATOR, {
+    logs: await logsProvider(chainId, provider),
+    chunk: LOG_CHUNK ? Number(LOG_CHUNK) : undefined,
+  });
+
+  /** What is still open. Nothing found is no proof, and it says so. */
+  const report = () => {
+    const open = handoverOpenPoints(safe, power);
+    for (const point of open) console.log(`OPEN: ${point}`);
     console.log(
-      "WARNING: trustedRelayer is not set yet. After the handoff only the multisig can set it."
+      open.length
+        ? "\nNOT DONE."
+        : "DONE: nobody but the Safe has power here, by what this node's events say. A node can " +
+            "leave one out without a sign: run this again with another node (LOGS_RPC)."
     );
+    if (open.length) process.exitCode = 1;
+  };
+  if (ACTION === "status") return report();
+
+  const now = (await provider.getBlock("latest"))!.timestamp;
+  const blocked = handoverBlocked(safe, power, now);
+  if (blocked) throw new Error(`The Safe's batch would fail: ${blocked}`);
+  const calls = handoverCalls(INTEGRATOR, safe, power);
+  if (!calls.length) {
+    console.log("There is nothing for the Safe to sign.");
+    return report();
   }
-  await proposeHandoff(integrator, ms.address);
-  printSafeBatch(INTEGRATOR, deployer, ms.address);
+  printCalls(calls);
+  writeBatch(out, {
+    chainId,
+    safe,
+    name: "PayQR: old integrator under the Safe",
+    description: `Take over ${INTEGRATOR} and remove everybody else's access`,
+    calls,
+  });
+  console.log(`\n${calls.length} calls written to ${out}. Nothing was sent.`);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+if (require.main === module) runScript(main);

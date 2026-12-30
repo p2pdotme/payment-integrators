@@ -2,6 +2,7 @@ import { expect } from "chai";
 import { ethers } from "hardhat";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
 import { time } from "@nomicfoundation/hardhat-network-helpers";
+import { deployTerminal, linkIdOf, startEachTestInTheMorning } from "./helpers/merchantTerminal";
 
 /**
  * Business sector, required at registration.
@@ -11,36 +12,6 @@ import { time } from "@nomicfoundation/hardhat-network-helpers";
  * `merchants` getter and the event. 31 characters covers every real label.
  */
 const SECTOR = ethers.encodeBytes32String("Retail");
-
-/** Deploys PaymentLinksLib and returns its address, for linking. */
-async function deployPaymentLinksLib(): Promise<string> {
-  const Lib = await ethers.getContractFactory("PaymentLinksLib");
-  const lib = await Lib.deploy();
-  await lib.waitForDeployment();
-  return await lib.getAddress();
-}
-
-/**
- * Deploys every library MerchantTerminalIntegrator links against, and returns
- * the map getContractFactory wants.
- *
- * There are three now, not one. The integrator reached the EIP-170 ceiling, so
- * the registration codecs (MerchantRegistryLib) and the settlement-bucket fund
- * helpers (SettlementLib) moved out alongside the payment-link lifecycle. A
- * deploy that links only PaymentLinksLib fails with "missing links".
- */
-async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
-  const out: Record<string, string> = {
-    PaymentLinksLib: await deployPaymentLinksLib(),
-  };
-  for (const name of ["MerchantRegistryLib", "SettlementLib", "MerchantImportLib"]) {
-    const F = await ethers.getContractFactory(name);
-    const c = await F.deploy();
-    await c.waitForDeployment();
-    out[name] = await c.getAddress();
-  }
-  return out;
-}
 
 /**
  * End-to-end: the money actually moves.
@@ -55,7 +26,8 @@ async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
  * changed lock timing or credited a different amount, this is where it shows.
  */
 describe("MerchantTerminalIntegrator — payment links, end to end", function () {
-  let owner: SignerWithAddress;
+  startEachTestInTheMorning();
+
   let ramesh: SignerWithAddress; // the merchant
   let relayer: SignerWithAddress; // the Worker's wallet
   let lp: SignerWithAddress; // liquidity provider
@@ -71,24 +43,25 @@ describe("MerchantTerminalIntegrator — payment links, end to end", function ()
   const INR = ethers.encodeBytes32String("INR");
   const PK = "04" + "ab".repeat(64);
   const CONFIG = ethers.hexlify(ethers.toUtf8Bytes("enc:{orderRef:47}"));
-  const LINK = ethers.id("ramesh-saree-order-47");
+  const SALT = ethers.id("ramesh-saree-order-47");
+  let LINK: string;
 
-  let SETTLEMENT: number;
+  let SETTLEMENT: number; // the hold, plus the step its end is rounded up to (V4)
 
   beforeEach(async function () {
-    [owner, ramesh, relayer, lp] = await ethers.getSigners();
+    [, ramesh, relayer, lp] = await ethers.getSigners();
 
     mockUsdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
     mockDiamond = await (
       await ethers.getContractFactory("MockDiamond")
     ).deploy(await mockUsdc.getAddress());
 
-    integrator = await (
-      await ethers.getContractFactory("MerchantTerminalIntegrator", {
-        libraries: await deployMerchantTerminalLibs(),
-      })
-    ).deploy(await mockDiamond.getAddress(), await mockUsdc.getAddress(), []);
-    SETTLEMENT = Number(await integrator.settlementPeriod());
+    ({ integrator } = await deployTerminal(
+      await mockDiamond.getAddress(),
+      await mockUsdc.getAddress()
+    ));
+    const hold = Number(await integrator.settlementPeriod());
+    SETTLEMENT = hold + Math.floor(hold / 64) + 1;
 
     client = await (
       await ethers.getContractFactory("SimpleERC721Client")
@@ -110,6 +83,7 @@ describe("MerchantTerminalIntegrator — payment links, end to end", function ()
         SECTOR
       );
     await integrator.setTrustedRelayer(relayer.address);
+    LINK = linkIdOf(ramesh.address, SALT);
   });
 
   /** Drives the mock Diamond through the LP-side completion of a BUY. */
@@ -125,7 +99,7 @@ describe("MerchantTerminalIntegrator — payment links, end to end", function ()
     // ── 1. Ramesh creates a ₹3,000 single-use link, expiring in 7 days ──
     const expiresAt = (await time.latest()) + 7 * 86400;
     await expect(
-      integrator.connect(ramesh).createLink(LINK, USDC(3), INR, expiresAt, 1, CONFIG)
+      integrator.connect(ramesh).createLink(SALT, USDC(3), INR, expiresAt, 1, CONFIG)
     ).to.emit(integrator, "LinkCreated");
 
     // The pay page reads this with no signature from Ramesh available.
@@ -196,10 +170,10 @@ describe("MerchantTerminalIntegrator — payment links, end to end", function ()
   });
 
   it("settlement parity: a link sale and a POS sale unlock at the same moment", async function () {
-    await integrator.connect(ramesh).createLink(LINK, USDC(5), INR, 0, 0, CONFIG);
+    await integrator.connect(ramesh).createLink(SALT, USDC(5), INR, 0, 0, CONFIG);
 
-    // Two sales in the same block-ish window: one through the link, one at the
-    // counter. If links changed lock timing, these would diverge.
+    // Two sales: one through the link, one at the counter. If links changed lock
+    // timing, these would diverge.
     const linkTx = await integrator
       .connect(relayer)
       .relayerPlaceOrder(LINK, client.target, PRODUCT_ID, 5, INR, 0, PK);
@@ -221,26 +195,47 @@ describe("MerchantTerminalIntegrator — payment links, end to end", function ()
       return name === "LinkOrderPlaced" ? ev.args[1] : ev.args[0];
     };
 
-    await completeOrder(await idOf(linkTx, "LinkOrderPlaced"), USDC(5));
-    await completeOrder(await idOf(posTx, "OrderPlaced"), USDC(5));
+    const linkOrder = await idOf(linkTx, "LinkOrderPlaced");
+    const posOrder = await idOf(posTx, "OrderPlaced");
 
+    // Both complete in ONE block, so only the kind of sale could make a difference.
+    const gas = { gasLimit: 5_000_000 }; // two of them have to fit in one block
+    const done: any[] = [];
+    await ethers.provider.send("evm_setAutomine", [false]);
+    try {
+      done.push(await mockDiamond.connect(lp).simulateOrderComplete(linkOrder, gas));
+      done.push(await mockDiamond.connect(lp).simulateOrderComplete(posOrder, gas));
+      await ethers.provider.send("evm_mine", []);
+    } finally {
+      await ethers.provider.send("evm_setAutomine", [true]);
+    }
+
+    // The end of the hold, rounded up to a step of 10 seconds (hold / 64 + 1).
+    const hold = Number(await integrator.settlementPeriod());
+    const step = Math.floor(hold / 64) + 1;
+    const unlockAt = Math.ceil(((await time.latest()) + hold) / step) * step;
+    await expect(done[0], "the link sale")
+      .to.emit(integrator, "OrderCompleted")
+      .withArgs(linkOrder, ramesh.address, USDC(5), unlockAt);
+    await expect(done[1], "the POS sale")
+      .to.emit(integrator, "OrderCompleted")
+      .withArgs(posOrder, ramesh.address, USDC(5), unlockAt);
+
+    // The last locked second: nothing is available yet.
+    await time.increaseTo(unlockAt);
     let bal = await balances(ramesh.address);
     expect(bal[0], "both sales pending together").to.equal(USDC(10));
-    expect(bal[1]).to.equal(0n);
-
-    // One second before the lock expires: still nothing available.
-    await time.increase(SETTLEMENT - 10);
-    bal = await balances(ramesh.address);
     expect(bal[1], "still locked just before the boundary").to.equal(0n);
 
-    // Past the boundary: BOTH unlock, together.
-    await time.increase(20);
+    // One second later: BOTH are.
+    await time.increaseTo(unlockAt + 1);
     bal = await balances(ramesh.address);
+    expect(bal[0]).to.equal(0n);
     expect(bal[1], "link and POS unlock on the same schedule").to.equal(USDC(10));
   });
 
   it("a reusable link takes many payments and each one settles", async function () {
-    await integrator.connect(ramesh).createLink(LINK, USDC(2), INR, 0, 0, CONFIG);
+    await integrator.connect(ramesh).createLink(SALT, USDC(2), INR, 0, 0, CONFIG);
 
     const ids: bigint[] = [];
     for (let i = 0; i < 4; i++) {
@@ -274,12 +269,12 @@ describe("MerchantTerminalIntegrator — payment links, end to end", function ()
   });
 
   it("a cancelled link order credits nothing and releases the daily slot", async function () {
-    await integrator.setDailyLimit(2);
-    await integrator.connect(ramesh).createLink(LINK, USDC(1), INR, 0, 0, CONFIG);
+    await integrator.setDailyLimit(1);
+    await integrator.connect(ramesh).createLink(SALT, USDC(1), INR, 0, 0, CONFIG);
+    const pay = () =>
+      integrator.connect(relayer).relayerPlaceOrder(LINK, client.target, PRODUCT_ID, 1, INR, 0, PK);
 
-    const t = await integrator
-      .connect(relayer)
-      .relayerPlaceOrder(LINK, client.target, PRODUCT_ID, 1, INR, 0, PK);
+    const t = await pay();
     const r = await t.wait();
     const ev = r.logs
       .map((l: any) => {
@@ -292,6 +287,12 @@ describe("MerchantTerminalIntegrator — payment links, end to end", function ()
       .find((e: any) => e && e.name === "LinkOrderPlaced");
     const orderId = ev.args[1];
 
+    // The open order holds the day's only slot: the next customer is refused.
+    const proxy = await ethers.getContractFactory("UserProxy");
+    await expect(pay())
+      .to.be.revertedWithCustomError(proxy, "CallFailed")
+      .withArgs(integrator.interface.getError("DailyLimitReached").selector);
+
     // Priya abandons the payment; the Diamond cancels.
     await mockDiamond.simulateOrderCancelled(orderId);
 
@@ -300,13 +301,14 @@ describe("MerchantTerminalIntegrator — payment links, end to end", function ()
     expect(bal[2]).to.equal(0n);
 
     // ...and the slot it consumed is returned, so the merchant is not
-    // penalised for a customer who walked away.
-    const info = await integrator.getDailyTxInfo(ramesh.address);
-    expect(info[0], "daily count released").to.equal(0n);
+    // penalised for a customer who walked away: the next one can pay.
+    await expect(pay())
+      .to.emit(integrator, "LinkOrderPlaced")
+      .withArgs(LINK, orderId + 1n, ramesh.address, USDC(1));
   });
 
   it("the relayer never holds or touches merchant USDC", async function () {
-    await integrator.connect(ramesh).createLink(LINK, USDC(3), INR, 0, 0, CONFIG);
+    await integrator.connect(ramesh).createLink(SALT, USDC(3), INR, 0, 0, CONFIG);
 
     const t = await integrator
       .connect(relayer)

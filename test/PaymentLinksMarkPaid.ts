@@ -1,6 +1,8 @@
 import { expect } from "chai";
 import { ethers } from "hardhat";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
+import { time } from "@nomicfoundation/hardhat-network-helpers";
+import { deployTerminal, linkIdOf, startEachTestInTheMorning } from "./helpers/merchantTerminal";
 
 /**
  * Business sector, required at registration.
@@ -10,36 +12,6 @@ import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
  * `merchants` getter and the event. 31 characters covers every real label.
  */
 const SECTOR = ethers.encodeBytes32String("Retail");
-
-/** Deploys PaymentLinksLib and returns its address, for linking. */
-async function deployPaymentLinksLib(): Promise<string> {
-  const Lib = await ethers.getContractFactory("PaymentLinksLib");
-  const lib = await Lib.deploy();
-  await lib.waitForDeployment();
-  return await lib.getAddress();
-}
-
-/**
- * Deploys every library MerchantTerminalIntegrator links against, and returns
- * the map getContractFactory wants.
- *
- * There are three now, not one. The integrator reached the EIP-170 ceiling, so
- * the registration codecs (MerchantRegistryLib) and the settlement-bucket fund
- * helpers (SettlementLib) moved out alongside the payment-link lifecycle. A
- * deploy that links only PaymentLinksLib fails with "missing links".
- */
-async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
-  const out: Record<string, string> = {
-    PaymentLinksLib: await deployPaymentLinksLib(),
-  };
-  for (const name of ["MerchantRegistryLib", "SettlementLib", "MerchantImportLib"]) {
-    const F = await ethers.getContractFactory(name);
-    const c = await F.deploy();
-    await c.waitForDeployment();
-    out[name] = await c.getAddress();
-  }
-  return out;
-}
 
 /**
  * Reaching PAID on a link order.
@@ -59,6 +31,8 @@ async function deployMerchantTerminalLibs(): Promise<Record<string, string>> {
  * this contract can drive through `UserProxy.execute`.
  */
 describe("MerchantTerminalIntegrator — payment links reach PAID", function () {
+  startEachTestInTheMorning();
+
   let owner: SignerWithAddress;
   let merchant1: SignerWithAddress;
   let merchant2: SignerWithAddress;
@@ -78,6 +52,8 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
   const PK = "04" + "ab".repeat(64);
   const CONFIG = ethers.hexlify(ethers.toUtf8Bytes("cfg"));
 
+  const SALT = ethers.id("salt-1");
+  const SALT2 = ethers.id("salt-2");
   let LINK: string;
   let LINK2: string;
 
@@ -92,21 +68,18 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
   }
 
   beforeEach(async function () {
-    [owner, merchant1, merchant2, relayer, attacker] = await ethers.getSigners();
+    [, merchant1, merchant2, relayer, attacker] = await ethers.getSigners();
 
     mockUsdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
     mockDiamond = await (
       await ethers.getContractFactory("MockDiamond")
     ).deploy(await mockUsdc.getAddress());
 
-    const Integrator = await ethers.getContractFactory("MerchantTerminalIntegrator", {
-      libraries: await deployMerchantTerminalLibs(),
-    });
-    integrator = await Integrator.deploy(
+    // `owner` is the Safe here: the one address with every power (V4).
+    ({ integrator, safe: owner } = await deployTerminal(
       await mockDiamond.getAddress(),
-      await mockUsdc.getAddress(),
-      []
-    );
+      await mockUsdc.getAddress()
+    ));
 
     erc721Client = await (
       await ethers.getContractFactory("SimpleERC721Client")
@@ -123,16 +96,15 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     await integrator.connect(merchant2).registerMerchant(enc("m2"), "Other Shop", "INR", SECTOR);
     await integrator.setTrustedRelayer(relayer.address);
 
-    const lib = await ethers.getContractAt("PaymentLinksLib", await deployPaymentLinksLib());
-    LINK = await lib.computeLinkId(merchant1.address, ethers.id("salt-1"));
-    LINK2 = await lib.computeLinkId(merchant1.address, ethers.id("salt-2"));
+    LINK = linkIdOf(merchant1.address, SALT);
+    LINK2 = linkIdOf(merchant1.address, SALT2);
   });
 
-  const mkLink = (id: string, qty: number, maxUses = 1, as = merchant1) =>
-    integrator.connect(as).createLink(id, UNIT_PRICE * BigInt(qty), INR, 0, maxUses, CONFIG);
+  const mkLink = (salt: string, qty: number, maxUses = 1, as = merchant1) =>
+    integrator.connect(as).createLink(salt, UNIT_PRICE * BigInt(qty), INR, 0, maxUses, CONFIG);
 
-  const mkVariableLink = (id: string, maxUses = 0, as = merchant1) =>
-    integrator.connect(as).createLink(id, 0, INR, 0, maxUses, CONFIG);
+  const mkVariableLink = (salt: string, maxUses = 0, as = merchant1) =>
+    integrator.connect(as).createLink(salt, 0, INR, 0, maxUses, CONFIG);
 
   const payLink = (id: string, qty: number) =>
     integrator
@@ -152,7 +124,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
 
   describe("order.user", function () {
     it("is the merchant's PROXY, not the merchant — otherwise nobody could ever mark it paid", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
 
@@ -182,7 +154,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     });
 
     it("the relayer calling the Diamond directly is refused — this is the bug, reproduced", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
 
@@ -204,7 +176,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
 
   describe("relayerMarkPaid", function () {
     it("advances a link order to PAID, and the merchant is credited on completion", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
       await accept(orderId);
@@ -222,7 +194,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     });
 
     it("is relayer-only", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
 
@@ -234,8 +206,8 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     });
 
     it("refuses an order that did not come from the link it names", async function () {
-      await mkLink(LINK, 1);
-      await mkLink(LINK2, 1);
+      await mkLink(SALT, 1);
+      await mkLink(SALT2, 1);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
 
@@ -260,7 +232,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
       // The kill switch stops NEW activity. A customer whose bank transfer has
       // already left cannot un-send it, so refusing them here would strand real
       // money with the LP and no one present to explain.
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
       await accept(orderId);
@@ -272,8 +244,35 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
       );
     });
 
+    it("keeps working after the link expired, and so do a cancel and the credit", async function () {
+      // The expiry only stops NEW orders. Two customers opened the page in time: the first
+      // one's bank transfer is already on its way, the second one gives up.
+      const expiresAt = (await time.latest()) + 3600;
+      await integrator.connect(merchant1).createLink(SALT, UNIT_PRICE, INR, expiresAt, 2, CONFIG);
+      await payLink(LINK, 1);
+      const paid = await lastOrderId();
+      await accept(paid);
+      await payLink(LINK, 1);
+      const givenUp = await lastOrderId();
+      expect((await integrator.getLink(LINK)).uses).to.equal(2);
+
+      await time.increaseTo(expiresAt + 1);
+      await expect(integrator.connect(relayer).relayerMarkPaid(LINK, paid))
+        .to.emit(integrator, "LinkOrderPaid")
+        .withArgs(LINK, paid);
+      await expect(integrator.connect(relayer).relayerCancelOrder(LINK, givenUp))
+        .to.emit(integrator, "LinkOrderCancelled")
+        .withArgs(LINK, givenUp);
+      expect((await integrator.getLink(LINK)).uses).to.equal(1);
+
+      await mockDiamond.simulateOrderComplete(paid);
+      expect((await integrator.getMerchantBalance(merchant1.address)).pending).to.equal(UNIT_PRICE);
+      // One use is free again, but a new payment is still refused, for the date.
+      await expect(payLink(LINK, 1)).to.be.revertedWithCustomError(integrator, "LinkExpired");
+    });
+
     it("but CANCEL is stopped by it — that is the direction a stolen key abuses", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
 
@@ -286,21 +285,29 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
 
   describe("relayerCancelOrder", function () {
     it("cancels through the proxy and gives the daily slot and the link use back", async function () {
-      await mkLink(LINK, 1, 2);
+      await integrator.setDailyLimit(1);
+      await mkLink(SALT, 1, 2);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
       expect((await integrator.getLink(LINK))[6]).to.equal(1); // uses
+      // The open order holds the day's only slot. usedToday does not show that: it
+      // counts PAID link orders, so only a second order can tell.
+      await expectCallFailedWith(payLink(LINK, 1), "DailyLimitReached()");
 
       await expect(integrator.connect(relayer).relayerCancelOrder(LINK, orderId))
         .to.emit(integrator, "LinkOrderCancelled")
-        .withArgs(LINK, orderId);
+        .withArgs(LINK, orderId)
+        .and.to.emit(mockDiamond, "MockOrderCancelledBy")
+        .withArgs(orderId, await integrator.proxyAddress(merchant1.address));
 
       expect((await integrator.getLink(LINK))[6]).to.equal(0); // use released
-      expect((await integrator.getDailyTxInfo(merchant1.address)).usedToday).to.equal(0);
+      await expect(payLink(LINK, 1)) // slot released
+        .to.emit(integrator, "LinkOrderPlaced")
+        .withArgs(LINK, orderId + 1n, merchant1.address, UNIT_PRICE);
     });
 
     it("is relayer-only", async function () {
-      await mkLink(LINK, 1);
+      await mkLink(SALT, 1);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
       await expect(
@@ -316,12 +323,13 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
       // A VARIABLE link (amount 0) is bounded at pay time, not creation — so
       // this is the path that proves validateOrder still sees link orders.
       // INR cap is 50 USDC; 6 x 10 = 60.
-      await mkVariableLink(LINK, 0);
+      await mkVariableLink(SALT, 0);
       await expectCallFailedWith(payLink(LINK, 6), "ExceedsPerTxCap()");
     });
 
     it("enforces the daily transaction count on PAID link orders (M-1)", async function () {
-      await mkLink(LINK, 1, 0);
+      await integrator.connect(owner).setDailyLimit(25);
+      await mkLink(SALT, 1, 0);
       // 25 link orders in flight hold every slot of the day as PENDING
       // reservations, so a 26th link order is refused (review #3: link sales are
       // bounded again)…
@@ -340,15 +348,61 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
       await expectCallFailedWith(payLink(LINK, 1), "DailyLimitReached()");
     });
 
+    it("an order that was marked paid takes one of the day's places, not two", async function () {
+      await integrator.setDailyLimit(2);
+      await mkLink(SALT, 1, 0);
+      await payLink(LINK, 1);
+      const orderId = await lastOrderId();
+      await accept(orderId);
+      await integrator.connect(relayer).relayerMarkPaid(LINK, orderId);
+
+      // One is paid and none is waiting, so there is room for exactly one more.
+      await expect(payLink(LINK, 1))
+        .to.emit(integrator, "LinkOrderPlaced")
+        .withArgs(LINK, orderId + 1n, merchant1.address, UNIT_PRICE);
+      await expectCallFailedWith(payLink(LINK, 1), "DailyLimitReached()");
+    });
+
+    it("an order placed before midnight and paid after it is a sale of the new day", async function () {
+      const usedToday = async () => (await integrator.getDailyTxInfo(merchant1.address)).usedToday;
+      const DAY = 86400;
+      const midnight = (Math.floor((await time.latest()) / DAY) + 1) * DAY;
+      await integrator.setDailyLimit(1);
+      await mkLink(SALT, 1, 0);
+
+      await time.increaseTo(midnight - 600);
+      await payLink(LINK, 1);
+      const orderId = await lastOrderId();
+      await accept(orderId);
+      // A counter sale on the old day. It must not be counted again on the new one.
+      await integrator
+        .connect(merchant1)
+        .userPlaceOrder(erc721Client.target, PRODUCT_ID, 1, INR, 0, PK);
+      expect(await usedToday()).to.equal(1n);
+
+      await time.increaseTo(midnight + 600);
+      expect(await usedToday()).to.equal(0n);
+      await integrator.connect(relayer).relayerMarkPaid(LINK, orderId);
+      expect(await usedToday()).to.equal(1n);
+      await expectCallFailedWith(payLink(LINK, 1), "DailyLimitReached()");
+
+      // A cancel now gives the slot of the new day back.
+      await mockDiamond.simulateOrderCancelled(orderId);
+      expect(await usedToday()).to.equal(0n);
+      await expect(payLink(LINK, 1))
+        .to.emit(integrator, "LinkOrderPlaced")
+        .withArgs(LINK, orderId + 2n, merchant1.address, UNIT_PRICE);
+    });
+
     it("refuses a frozen merchant at pay time", async function () {
-      await mkLink(LINK, 1, 0);
+      await mkLink(SALT, 1, 0);
       await integrator.freezeMerchant(merchant1.address);
       await expectCallFailedWith(payLink(LINK, 1), "MerchantIsFrozen()");
     });
 
     it("still lets the merchant's own fiat withdrawal through the carve-out", async function () {
       // Proves narrowing the carve-out to `_sellPlacement` did not break SELL.
-      await mkLink(LINK, 1, 0);
+      await mkLink(SALT, 1, 0);
       await payLink(LINK, 1);
       await mockDiamond.simulateOrderComplete(await lastOrderId());
       await ethers.provider.send("evm_increaseTime", [3600]);
@@ -364,7 +418,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
 
   describe("maxUses", function () {
     it("takes exactly three payments on a three-use link, then refuses", async function () {
-      await mkLink(LINK, 1, 3);
+      await mkLink(SALT, 1, 3);
 
       for (let i = 0; i < 3; i++) {
         await payLink(LINK, 1);
@@ -377,7 +431,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     });
 
     it("treats maxUses == 0 as unlimited", async function () {
-      await mkLink(LINK, 1, 0);
+      await mkLink(SALT, 1, 0);
       for (let i = 0; i < 5; i++) {
         await payLink(LINK, 1);
         await mockDiamond.simulateOrderComplete(await lastOrderId());
@@ -386,7 +440,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     });
 
     it("an abandoned checkout does not consume a use", async function () {
-      await mkLink(LINK, 1, 1);
+      await mkLink(SALT, 1, 1);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
 
@@ -403,7 +457,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
 
   describe("strikes", function () {
     it("records a strike when a marked-paid order is later cancelled", async function () {
-      await mkLink(LINK, 1, 3);
+      await mkLink(SALT, 1, 3);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
 
@@ -419,7 +473,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     });
 
     it("clears the strike when the claim proves true", async function () {
-      await mkLink(LINK, 1, 3);
+      await mkLink(SALT, 1, 3);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
 
@@ -430,7 +484,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     });
 
     it("does NOT block the link — that would let anyone kill a merchant's link", async function () {
-      await mkLink(LINK, 1, 0);
+      await mkLink(SALT, 1, 0);
       for (let i = 0; i < 3; i++) {
         await payLink(LINK, 1);
         const id = await lastOrderId();
@@ -446,7 +500,7 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     });
 
     it("lets the owner or an admin reset strikes, but nobody else", async function () {
-      await mkLink(LINK, 1, 0);
+      await mkLink(SALT, 1, 0);
       await payLink(LINK, 1);
       const orderId = await lastOrderId();
       await accept(orderId);
@@ -464,18 +518,24 @@ describe("MerchantTerminalIntegrator — payment links reach PAID", function () 
     });
   });
 
-  // ─── Link ids cannot be squatted ──────────────────────────────────
+  // ─── The contract makes the link's id ─────────────────────────────
 
   describe("computeLinkId", function () {
-    it("binds the id to the merchant, so an observer cannot front-run creation", async function () {
-      const lib = await ethers.getContractAt("PaymentLinksLib", await deployPaymentLinksLib());
+    it("is the id createLink gives: from the caller's address and the salt", async function () {
+      const { libs } = await deployTerminal(
+        await mockDiamond.getAddress(),
+        await mockUsdc.getAddress()
+      );
+      const lib = await ethers.getContractAt("PaymentLinksLib", libs.PaymentLinksLib);
       const salt = ethers.id("same-salt");
       const forM1 = await lib.computeLinkId(merchant1.address, salt);
-      const forAttacker = await lib.computeLinkId(attacker.address, salt);
+      expect(forM1).to.equal(linkIdOf(merchant1.address, salt));
+      expect(await lib.computeLinkId(merchant2.address, salt)).to.not.equal(forM1);
 
-      expect(forM1).to.not.equal(forAttacker);
-      // The attacker cannot produce merchant1's id even knowing the salt.
-      await expect(mkLink(forM1, 1, 1, merchant1)).to.emit(integrator, "LinkCreated");
+      // Another merchant sending the same salt first changes nothing for merchant1.
+      await mkLink(salt, 1, 1, merchant2);
+      await mkLink(salt, 1, 1, merchant1);
+      expect((await integrator.getLink(forM1)).owner).to.equal(merchant1.address);
     });
   });
 });

@@ -1,22 +1,16 @@
 /**
- * Deploys the full stack to the local node and writes the addresses the Worker
- * E2E test reads. Mirrors a real deployment: register a merchant, appoint the
- * relayer, fund it with gas.
+ * Deploys the full stack to the LOCAL node and writes the addresses the relayer's
+ * end-to-end tests read. Mirrors a real V4 deployment: a Safe controls the integrator,
+ * a merchant registers, the Router is the only contract that may place link orders.
+ *
+ *   npx hardhat node
+ *   npx hardhat run scripts/e2e-setup.js --network localhost
  */
 const { ethers } = require("hardhat");
 const fs = require("fs");
 const path = require("path");
 
-/**
- * Deploys every library MerchantTerminalIntegrator links against.
- *
- * There are THREE now, not one. The integrator reached the EIP-170 ceiling, so
- * registration validation (MerchantRegistryLib) and the settlement-bucket fund
- * helpers (SettlementLib) moved out alongside the payment-link lifecycle. A
- * deploy that links only PaymentLinksLib fails with "missing links" — and from
- * here that surfaces as every e2e suite dying in its fixture rather than as one
- * legible error.
- */
+/** Deploys every library MerchantTerminalIntegrator links against. */
 async function deployMerchantTerminalLibs() {
   const out = {};
   for (const name of [
@@ -47,8 +41,37 @@ const OUT =
   process.env.E2E_OUT ||
   path.resolve(__dirname, "..", "..", "payqr-relayer", "test", "e2e-addresses.json");
 
+/**
+ * A Safe that needs two of four owners (the last four test wallets), as on mainnet, and
+ * a function that lets it make a call: both signatures, one after the other.
+ */
+async function deploySafe() {
+  const owners = (await ethers.getSigners()).slice(-4);
+  const safe = await (
+    await ethers.getContractFactory("MockSafe")
+  ).deploy(
+    owners.map((o) => o.address),
+    2
+  );
+  await safe.waitForDeployment();
+  let nonce = 0;
+  const callAsSafe = async (contract, name, args) => {
+    const data = contract.interface.encodeFunctionData(name, args);
+    nonce++;
+    for (const owner of owners.slice(0, 2)) {
+      await (await safe.connect(owner).exec(await contract.getAddress(), data, nonce)).wait();
+    }
+  };
+  return { safe, callAsSafe };
+}
+
 async function main() {
+  const { chainId } = await ethers.provider.getNetwork();
+  if (chainId !== 1337n && chainId !== 31337n) {
+    throw new Error(`This is for a local node only, not for chain ${chainId}`);
+  }
   const [deployer, merchant, relayer, customer] = await ethers.getSigners();
+  const { safe, callAsSafe } = await deploySafe();
 
   const usdc = await (await ethers.getContractFactory("MockUSDC")).deploy();
   const diamond = await (
@@ -58,7 +81,8 @@ async function main() {
     await ethers.getContractFactory("MerchantTerminalIntegrator", {
       libraries: await deployMerchantTerminalLibs(),
     })
-  ).deploy(await diamond.getAddress(), await usdc.getAddress(), []);
+  ).deploy(await diamond.getAddress(), await usdc.getAddress(), await safe.getAddress(), []);
+  // Not TerminalPriceClient, which production uses: the relayer's tests change prices.
   const client = await (
     await ethers.getContractFactory("SimpleERC721Client")
   ).deploy(await integrator.getAddress(), await usdc.getAddress(), "Saree", "SAREE");
@@ -127,12 +151,18 @@ async function main() {
 
   const router = await (
     await ethers.getContractFactory("LinkRouter")
-  ).deploy(await integrator.getAddress());
+  ).deploy(await integrator.getAddress(), ethers.ZeroAddress);
   await router.waitForDeployment();
 
-  // THE one on-chain change the whole design needs. The trusted relayer becomes
-  // a contract that holds nothing, instead of a funded EOA.
-  await integrator.setTrustedRelayer(await router.getAddress());
+  // What the Safe's first batch does on a real network: THE one on-chain change the
+  // whole design needs (the trusted relayer becomes a contract that holds nothing,
+  // instead of a funded wallet), and the jobs. The first test wallet is the staff
+  // member of the relayer's tests: 2 SUPPORT + 4 MANAGER.
+  await callAsSafe(integrator, "setTrustedRelayer", [await router.getAddress()]);
+  await callAsSafe(integrator, "setRoles", [deployer.address, 2 + 4]);
+  // V4 starts at 5 sales a day, and one test file alone makes more. 25 is what the
+  // tests were written for.
+  await callAsSafe(integrator, "setDailyLimit", [25]);
 
   // The old relayer is still funded here only so the legacy suites keep
   // exercising the path they were written for. Nothing on the Router path
@@ -175,7 +205,11 @@ async function main() {
   console.log(JSON.stringify(out, null, 2));
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+module.exports = { main };
+
+if (require.main === module) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
